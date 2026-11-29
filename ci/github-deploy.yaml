@@ -4,10 +4,13 @@ Description: >-
   Deploy once by hand; see README.org.
 
 Parameters:
-  GitHubRepo:
+  GitHubSubjectPrefix:
     Type: String
-    Default: rosalogia/ferris
-    Description: owner/name of the repository allowed to deploy
+    Default: repo:rosalogia@66163965/ferris@1477071728
+    Description: >-
+      Start of the repository's OIDC subject claim. New repositories use immutable subjects that
+      name the owner and repository by ID as well as name, so a renamed or recreated repository
+      can't match. Find it with: gh api repos/OWNER/REPO/actions/oidc/customization/sub
   AppStackName:
     Type: String
     Default: ferris
@@ -57,7 +60,7 @@ Resources:
               StringEquals:
                 token.actions.githubusercontent.com:aud: sts.amazonaws.com
                 # Only workflows running on main
-                token.actions.githubusercontent.com:sub: !Sub repo:${GitHubRepo}:ref:refs/heads/main
+                token.actions.githubusercontent.com:sub: !Sub ${GitHubSubjectPrefix}:ref:refs/heads/main
       Policies:
         - PolicyName: deploy
           PolicyDocument:
