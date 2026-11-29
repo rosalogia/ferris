@@ -15,3 +15,9 @@ tracing.workspace = true
 aws-sdk-dynamodb.workspace = true
 serde_dynamo.workspace = true
 reqwest.workspace = true
+# For the census-preview tool
+tokio.workspace = true
+
+[[bin]]
+name = "census-preview"
+path = "src/bin/census_preview.rs"

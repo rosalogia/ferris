@@ -331,6 +331,9 @@ You can't deploy or change infrastructure. Changes reach the bot by being merged
 - *Secrets*: never commit them. Use =ctx.secret=, and mention in the PR which ones need setting.
 - *Cost*: the bot is meant to cost ~$0. A few DynamoDB reads per tick is fine. Avoid scanning large
   amounts of data every minute.
+- *Only contact members*: before DMing someone, mentioning them, or listing them in a message,
+  check =ctx.is_member(guild, user)=. People who left the server shouldn't hear from the bot,
+  and data about them (a stored birthday, a registered goal) doesn't make them fair game.
 - *Data*: store and log only what your module needs. Everything stored is visible to your
   module's contributors, and the logs are visible to *all* contributors. In particular:
   - Don't store or log message content beyond what the feature needs. Store IDs, not copies of

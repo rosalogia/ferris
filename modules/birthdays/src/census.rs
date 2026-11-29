@@ -4,6 +4,7 @@
 //! otherwise it's left to expire, spacing scans `SCAN_INTERVAL` apart.
 
 use crate::{
+    confirm,
     data::{Birthday, Source},
     extract::{self, Post},
     store::Store,
@@ -14,7 +15,7 @@ use serenity::{
     builder::GetMessages,
     model::{
         channel::Message,
-        id::{ChannelId, MessageId},
+        id::{ChannelId, GuildId, MessageId},
     },
 };
 use std::collections::HashMap;
@@ -65,6 +66,7 @@ pub async fn scan(ctx: &Ctx, store: &Store, guild_id: u64) -> Result<()> {
     // Messages are in order, so a member's latest post wins
     let by_id: HashMap<u64, &Message> = posts.iter().map(|m| (m.id.get(), *m)).collect();
     let mut recorded = 0;
+    let mut to_confirm: HashMap<u64, Birthday> = HashMap::new();
     for f in &found {
         let Some(message) = by_id.get(&f.message_id) else { continue };
         let birthday = Birthday {
@@ -76,15 +78,32 @@ pub async fn scan(ctx: &Ctx, store: &Store, guild_id: u64) -> Result<()> {
             source: Source::Census,
             opted_out: false,
             census_message_id: Some(f.message_id),
+            // Ambiguous: keep the other reading and ask, rather than guess
+            alternative: f.ambiguous.then_some((f.day, f.month)),
+            asked_at: None,
             updated_at: Utc::now(),
         };
         if store.put_census_birthday(&birthday).await? {
             recorded += 1;
+            // A later, clear post replaces an earlier ambiguous one
+            if birthday.alternative.is_some() {
+                to_confirm.insert(birthday.user_id, birthday);
+            } else {
+                to_confirm.remove(&birthday.user_id);
+            }
+        }
+    }
+
+    if !to_confirm.is_empty() {
+        let server_name = GuildId::new(guild_id).to_partial_guild(ctx.http()).await
+            .map(|g| g.name).unwrap_or_else(|_| "the server".into());
+        for birthday in to_confirm.values() {
+            confirm::ask(ctx, store, birthday, &server_name).await?;
         }
     }
     info!(
-        "Read {} #census messages in guild {}: {} birthdays found, {} recorded",
-        page.len(), guild_id, found.len(), recorded
+        "Read {} #census messages in guild {}: {} birthdays found, {} recorded, {} to confirm",
+        page.len(), guild_id, found.len(), recorded, to_confirm.len()
     );
 
     let cursor = page.last().map(|m| m.id.get());

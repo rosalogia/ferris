@@ -12,7 +12,18 @@ use serenity::{
     builder::{CreateAllowedMentions, CreateMessage},
     model::id::{ChannelId, GuildId, UserId},
 };
+use std::collections::HashMap;
 use tracing::{info, warn};
+
+/// Membership, checked once per person per run
+async fn is_member(ctx: &Ctx, cache: &mut HashMap<u64, bool>, guild_id: u64, user_id: u64) -> Result<bool> {
+    if let Some(&member) = cache.get(&user_id) {
+        return Ok(member);
+    }
+    let member = ctx.is_member(guild_id, user_id).await?;
+    cache.insert(user_id, member);
+    Ok(member)
+}
 
 /// The server's local date and time
 pub fn local_now(config: &GuildConfig, now: DateTime<Utc>) -> Result<(NaiveDate, NaiveTime)> {
@@ -58,16 +69,17 @@ pub async fn run(ctx: &Ctx, store: &Store, guild_id: u64, date: NaiveDate) -> Re
     let Some(config) = store.get_config(guild_id).await? else { return Ok(()) };
     let guild = GuildId::new(guild_id);
     let birthdays = store.list_birthdays(guild_id).await?;
+    let mut members = HashMap::new();
 
     // Happy-birthday post, for members still in the server
     if let Some(channel) = config.announce_channel_id {
         let mut celebrating = Vec::new();
         for b in &birthdays {
             if b.date().is_some_and(|(m, d)| dates::is_on(m, d, date)) {
-                let user = UserId::new(b.user_id);
-                match guild.member(ctx.http(), user).await {
-                    Ok(_) => celebrating.push(user),
-                    Err(_) => info!("Skipping birthday of {} in guild {}: not a member", user, guild_id),
+                if is_member(ctx, &mut members, guild_id, b.user_id).await? {
+                    celebrating.push(UserId::new(b.user_id));
+                } else {
+                    info!("Skipping birthday of {} in guild {}: not a member", b.user_id, guild_id);
                 }
             }
         }
@@ -80,7 +92,21 @@ pub async fn run(ctx: &Ctx, store: &Store, guild_id: u64, date: NaiveDate) -> Re
         }
     }
 
-    // Reminder DMs, one per subscriber with anything due
+    // Reminders only mention members whose birthday has a reminder due today
+    let mut due = Vec::new();
+    for b in &birthdays {
+        let Some((m, d)) = b.date() else { continue };
+        let any_due = Lead::ALL.into_iter().any(|lead| dates::reminder_due(m, d, lead, date).is_some());
+        if any_due && is_member(ctx, &mut members, guild_id, b.user_id).await? {
+            due.push(b.clone());
+        }
+    }
+    if due.is_empty() {
+        info!("No birthday reminders due on {} in guild {}", date, guild_id);
+        return Ok(());
+    }
+
+    // Reminder DMs, one per subscriber with anything due, and only to members
     let server_name = guild.to_partial_guild(ctx.http()).await.map(|g| g.name).unwrap_or_else(|_| "the server".into());
     let mut sent = 0;
     for sub in store.list_reminders(guild_id).await?.into_iter().filter(|r| r.any()) {
@@ -88,8 +114,8 @@ pub async fn run(ctx: &Ctx, store: &Store, guild_id: u64, date: NaiveDate) -> Re
             .into_iter()
             .filter(|lead| match lead { Lead::Month => sub.month, Lead::Week => sub.week, Lead::Day => sub.day })
             .collect();
-        let lines = reminder_lines(&birthdays, sub.user_id, &leads, date);
-        if lines.is_empty() {
+        let lines = reminder_lines(&due, sub.user_id, &leads, date);
+        if lines.is_empty() || !is_member(ctx, &mut members, guild_id, sub.user_id).await? {
             continue;
         }
 
@@ -151,7 +177,8 @@ mod tests {
     fn birthday(user_id: u64, name: &str, month: u32, day: u32) -> Birthday {
         Birthday {
             guild_id: 1, user_id, month: Some(month), day: Some(day), name: name.into(),
-            source: Source::Census, opted_out: false, census_message_id: None, updated_at: Utc::now(),
+            source: Source::Census, opted_out: false, census_message_id: None, alternative: None, asked_at: None,
+            updated_at: Utc::now(),
         }
     }
 

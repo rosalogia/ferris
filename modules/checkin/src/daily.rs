@@ -166,11 +166,16 @@ async fn archive_post(http: &Http, guild_id: u64, post: &DailyPost) -> Result<()
 /// Post the daily check-in message
 async fn post_daily_message(ctx: &Ctx, store: &Store, guild_id: u64, channel_id: ChannelId, cycle_date: NaiveDate) -> Result<()> {
     let http = ctx.http();
-    // Active users, sorted by streak (highest first) for motivation
-    let mut active_users: Vec<UserData> = store.list_users(guild_id).await?
-        .into_iter()
-        .filter(|user| user.is_active)
-        .collect();
+    // Active users still in the server (people who left aren't listed or pinged), sorted by
+    // streak (highest first) for motivation
+    let mut active_users: Vec<UserData> = Vec::new();
+    for user in store.list_users(guild_id).await?.into_iter().filter(|user| user.is_active) {
+        if ctx.is_member(guild_id, user.user_id).await? {
+            active_users.push(user);
+        } else {
+            debug!("Leaving user {} out of the daily post in guild {}: not a member", user.user_id, guild_id);
+        }
+    }
     active_users.sort_by(|a, b| b.current_streak.cmp(&a.current_streak));
 
     // Post the message with a check-in button

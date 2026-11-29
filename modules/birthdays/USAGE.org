@@ -6,9 +6,13 @@ before someone's birthday, and see the bot wish them a happy birthday on the day
 * Where birthdays come from
 - *#census*: members often mention their birthday when they introduce themselves. The bot reads
   new #census posts every few minutes, and Claude Haiku (an AI model, through Anthropic's API)
-  picks out each poster's own birthday. It only records the month and day, never the year. It
-  skips dates it can't be sure of, such as =3/4=, which could be March 4 or April 3.
+  picks out each poster's own birthday. It only records the month and day, never the year.
+- *Ambiguous dates*: an all-number date like =5/11= could be May 11 or November 5, and members
+  often ignore the census template's "(day/month)" hint. So the bot doesn't guess. It stores the
+  date as unconfirmed, uses it nowhere, and DMs the member once with a button for each reading
+  (and "Neither"). If they've left the server, or don't answer, it stays unused.
 - *=/birthday set=*: members can set their own, and that always takes priority over #census.
+  Admins can set someone else's with the =user= option, e.g. to fix a misread post.
 
 * Commands
 | Command               | What it does                                                          |
@@ -28,7 +32,11 @@ the server's configured time, on the server's calendar day. A month before means
 month earlier.
 
 *Happy-birthday posts* go to the configured channel at the configured time, mentioning everyone
-whose birthday it is. They're skipped for people who have left the server.
+whose birthday it is.
+
+*People who have left the server* are never contacted or listed: no DMs, birthday posts,
+reminders about them, or entries in =/birthday upcoming= and the calendar. Their stored dates
+stay in case they come back.
 
 *February 29* birthdays are celebrated on February 28 in non-leap years.
 
@@ -49,7 +57,12 @@ whose birthday it is. They're skipped for people who have left the server.
    #+BEGIN_SRC sh
    aws ssm put-parameter --type SecureString --name /ferris/modules/birthdays/anthropic-api-key --value '…'
    #+END_SRC
-4. As a server admin, run
+4. Optionally, check accuracy first with the preview tool. It reads recent #census posts and
+   prints what it would find, without saving anything:
+   #+BEGIN_SRC sh
+   DISCORD_TOKEN=... ANTHROPIC_API_KEY=... cargo run --bin census-preview -- <census channel id> 100
+   #+END_SRC
+5. As a server admin, run
    =/birthday setup census-channel:#census announce-channel:#… time:09:00 timezone:America/New_York=.
    The first scan works through the whole #census history, 100 posts at a time.
 

@@ -987,6 +987,7 @@ dependencies = [
  "serde_dynamo",
  "serde_json",
  "serenity",
+ "tokio",
  "tracing",
 ]
 

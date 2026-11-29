@@ -4,6 +4,7 @@
 
 pub mod census;
 pub mod commands;
+pub mod confirm;
 pub mod daily;
 pub mod data;
 pub mod dates;
@@ -16,7 +17,7 @@ use ferris_core::{async_trait, respond, Ctx, Module, Result, TableDef};
 use serde::{Deserialize, Serialize};
 use serenity::{
     builder::{CreateAttachment, CreateCommand, CreateInteractionResponse, EditInteractionResponse},
-    model::{application::CommandInteraction, id::GuildId},
+    model::{application::{CommandInteraction, ComponentInteraction}, id::GuildId},
 };
 use store::Store;
 use tracing::{error, info};
@@ -55,6 +56,11 @@ impl Module for Birthdays {
         }
     }
 
+    async fn on_component(&self, ctx: &Ctx, component: &ComponentInteraction, id: &str) -> Result<CreateInteractionResponse> {
+        Ok(confirm::handle(&Store::new(ctx)?, component, id).await?
+            .unwrap_or_else(|| respond::ephemeral("This button isn't available any more.")))
+    }
+
     async fn on_tick(&self, ctx: &Ctx, now: DateTime<Utc>) -> Result<()> {
         let store = Store::new(ctx)?;
         for config in store.list_configs().await? {
@@ -89,7 +95,13 @@ impl Module for Birthdays {
             Job::Daily { guild_id, date } => daily::run(ctx, &store, guild_id, date).await,
             Job::Calendar { guild_id } => {
                 let followup = job.followup.ok_or("Calendar job without an interaction")?;
-                let birthdays = store.list_birthdays(guild_id).await?;
+                // Only members still in the server
+                let mut birthdays = Vec::new();
+                for b in store.list_birthdays(guild_id).await?.into_iter().filter(|b| b.date().is_some()) {
+                    if ctx.is_member(guild_id, b.user_id).await? {
+                        birthdays.push(b);
+                    }
+                }
                 let entries: Vec<ics::Entry> = birthdays
                     .iter()
                     .filter_map(|b| {
