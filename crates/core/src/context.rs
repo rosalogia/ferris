@@ -6,7 +6,7 @@ use serenity::{
     http::Http,
     model::{
         application::{CommandInteraction, ComponentInteraction, ModalInteraction},
-        id::{ApplicationId, UserId},
+        id::{ApplicationId, GuildId, UserId},
     },
 };
 
@@ -52,6 +52,22 @@ impl Ctx {
     /// Whether a user is one of the bot owners (the `OwnerIds` deploy parameter)
     pub fn is_owner(&self, user: UserId) -> bool {
         self.services.is_owner(user)
+    }
+
+    /// Whether a user is currently a member of a server. **Check this before contacting anyone**:
+    /// DMing, mentioning, or listing them in a message. People who left shouldn't hear from the
+    /// bot. A "not found" from Discord means not a member; any other failure is an error, so
+    /// an outage isn't mistaken for everyone having left.
+    pub async fn is_member(&self, guild: impl Into<GuildId>, user: impl Into<UserId>) -> Result<bool> {
+        match self.http().get_member(guild.into(), user.into()).await {
+            Ok(_) => Ok(true),
+            Err(serenity::Error::Http(serenity::http::HttpError::UnsuccessfulRequest(response)))
+                if response.status_code.as_u16() == 404 =>
+            {
+                Ok(false)
+            }
+            Err(e) => Err(e.into()),
+        }
     }
 
     /// One of this module's secrets (API keys and the like), stored as an SSM SecureString at

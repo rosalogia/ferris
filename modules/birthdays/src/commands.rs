@@ -16,6 +16,7 @@ use serenity::{
     model::{
         application::{CommandInteraction, CommandOptionType},
         channel::ChannelType,
+        id::UserId,
     },
 };
 
@@ -40,7 +41,8 @@ pub fn command() -> CreateCommand {
         .add_option(sub("set", "Set your birthday (this overrides what was read from #census)")
             .add_sub_option(month)
             .add_sub_option(CreateCommandOption::new(CommandOptionType::Integer, "day", "Day of the month")
-                .required(true).min_int_value(1).max_int_value(31)))
+                .required(true).min_int_value(1).max_int_value(31))
+            .add_sub_option(CreateCommandOption::new(CommandOptionType::User, "user", "Admins: set someone else's birthday")))
         .add_option(sub("remove", "Forget your birthday, and don't read it from #census again"))
         .add_option(sub("show", "Show someone's birthday")
             .add_sub_option(CreateCommandOption::new(CommandOptionType::User, "user", "Whose birthday (defaults to yours)")))
@@ -70,6 +72,14 @@ fn own_name(command: &CommandInteraction) -> String {
         .unwrap_or_else(|| command.user.name.clone())
 }
 
+/// The name of a user picked in a command option, as shown in this server
+fn resolved_name(command: &CommandInteraction, user: UserId) -> String {
+    let resolved = &command.data.resolved;
+    resolved.members.get(&user).and_then(|m| m.nick.clone())
+        .or_else(|| resolved.users.get(&user).map(|u| u.global_name.clone().unwrap_or_else(|| u.name.clone())))
+        .unwrap_or_else(|| user.to_string())
+}
+
 pub async fn handle(ctx: &Ctx, store: &Store, command: &CommandInteraction) -> Result<CreateInteractionResponse> {
     let guild_id = options::guild_id(command)?.get();
     let Some((name, opts)) = options::subcommand(command) else {
@@ -79,7 +89,7 @@ pub async fn handle(ctx: &Ctx, store: &Store, command: &CommandInteraction) -> R
         "set" => set(store, command, guild_id, opts).await,
         "remove" => remove(store, command, guild_id).await,
         "show" => show(store, command, guild_id, opts).await,
-        "upcoming" => upcoming(store, guild_id).await,
+        "upcoming" => upcoming(ctx, store, guild_id).await,
         "calendar" => ctx.defer(command, Job::Calendar { guild_id }, true).await,
         "reminders" => reminders(store, command, guild_id, opts).await,
         "setup" => setup(ctx, store, command, guild_id, opts).await,
@@ -97,18 +107,33 @@ async fn set(store: &Store, command: &CommandInteraction, guild_id: u64, opts: O
         return Err(user_error(format!("{} doesn't have a day {day}.", MONTHS[(month.clamp(1, 12) - 1) as usize])));
     }
 
+    // Admins can set someone else's, e.g. to fix a misread #census post
+    let target = options::user(opts, "user")?.filter(|&u| u != command.user.id);
+    if target.is_some() && !options::is_admin(command) {
+        return Err(user_error("Only admins can set someone else's birthday."));
+    }
+    let (user_id, name) = match target {
+        Some(user) => (user, resolved_name(command, user)),
+        None => (command.user.id, own_name(command)),
+    };
+
     store.put_birthday(&Birthday {
         guild_id,
-        user_id: command.user.id.get(),
+        user_id: user_id.get(),
         month: Some(month),
         day: Some(day),
-        name: own_name(command),
+        name,
         source: Source::Command,
         opted_out: false,
         census_message_id: None,
+        alternative: None,
+        asked_at: None,
         updated_at: Utc::now(),
     }).await?;
-    Ok(respond::ephemeral(format!("🎂 Your birthday is set to **{}**.", format_date(month, day))))
+    Ok(respond::ephemeral(match target {
+        Some(user) => format!("🎂 <@{user}>'s birthday is set to **{}**.", format_date(month, day)),
+        None => format!("🎂 Your birthday is set to **{}**.", format_date(month, day)),
+    }))
 }
 
 async fn remove(store: &Store, command: &CommandInteraction, guild_id: u64) -> Result<CreateInteractionResponse> {
@@ -121,6 +146,8 @@ async fn remove(store: &Store, command: &CommandInteraction, guild_id: u64) -> R
         source: Source::Command,
         opted_out: true,
         census_message_id: None,
+        alternative: None,
+        asked_at: None,
         updated_at: Utc::now(),
     }).await?;
     Ok(respond::ephemeral(
@@ -156,12 +183,25 @@ pub fn upcoming_list(birthdays: &[Birthday], today: NaiveDate, days: i64) -> Vec
     list
 }
 
-async fn upcoming(store: &Store, guild_id: u64) -> Result<CreateInteractionResponse> {
+/// /birthday upcoming checks membership one by one within Discord's 3-second deadline, so it
+/// lists at most this many
+const UPCOMING_MAX: usize = 15;
+
+async fn upcoming(ctx: &Ctx, store: &Store, guild_id: u64) -> Result<CreateInteractionResponse> {
     let today = match store.get_config(guild_id).await? {
         Some(config) => local_now(&config, Utc::now())?.0,
         None => Utc::now().date_naive(),
     };
-    let list = upcoming_list(&store.list_birthdays(guild_id).await?, today, UPCOMING_DAYS);
+    let mut list = Vec::new();
+    for entry in upcoming_list(&store.list_birthdays(guild_id).await?, today, UPCOMING_DAYS) {
+        if list.len() == UPCOMING_MAX {
+            break;
+        }
+        // People who left aren't listed
+        if ctx.is_member(guild_id, entry.2).await? {
+            list.push(entry);
+        }
+    }
     if list.is_empty() {
         return Ok(respond::ephemeral(format!("No birthdays in the next {UPCOMING_DAYS} days.")));
     }
@@ -255,7 +295,8 @@ mod tests {
     fn birthday(user_id: u64, month: u32, day: u32) -> Birthday {
         Birthday {
             guild_id: 1, user_id, month: Some(month), day: Some(day), name: format!("u{user_id}"),
-            source: Source::Census, opted_out: false, census_message_id: None, updated_at: Utc::now(),
+            source: Source::Census, opted_out: false, census_message_id: None, alternative: None, asked_at: None,
+            updated_at: Utc::now(),
         }
     }
 

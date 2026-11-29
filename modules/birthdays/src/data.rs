@@ -60,14 +60,29 @@ pub struct Birthday {
     pub opted_out: bool,
     #[serde(default)]
     pub census_message_id: Option<u64>,
+    /// Set when a #census date could be read either way (like 5/11): the other reading, as
+    /// (month, day). The birthday isn't used until the member confirms one.
+    #[serde(default)]
+    pub alternative: Option<(u32, u32)>,
+    /// When the member was asked to confirm an ambiguous date
+    #[serde(default)]
+    pub asked_at: Option<DateTime<Utc>>,
     pub updated_at: DateTime<Utc>,
 }
 
 impl Birthday {
-    /// Month and day, unless the member opted out
+    /// Month and day, unless the member opted out or the date is still unconfirmed
     pub fn date(&self) -> Option<(u32, u32)> {
-        match (self.opted_out, self.month, self.day) {
-            (false, Some(month), Some(day)) => Some((month, day)),
+        match (self.opted_out, self.alternative, self.month, self.day) {
+            (false, None, Some(month), Some(day)) => Some((month, day)),
+            _ => None,
+        }
+    }
+
+    /// The two readings of an unconfirmed date, as stored then alternative
+    pub fn unconfirmed(&self) -> Option<[(u32, u32); 2]> {
+        match (self.opted_out, self.alternative, self.month, self.day) {
+            (false, Some(alt), Some(month), Some(day)) => Some([(month, day), alt]),
             _ => None,
         }
     }
