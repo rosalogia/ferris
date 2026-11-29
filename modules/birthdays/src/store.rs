@@ -61,25 +61,28 @@ impl Store {
         self.config.scan().await
     }
 
-    /// Apply /birthday setup changes, creating the server's config if needed
+    /// Apply /birthday setup changes, creating the server's config if needed. A setting that
+    /// isn't given keeps its current value, or gets its default on a new config.
     pub async fn save_setup(&self, guild_id: u64, setup: &Setup) -> Result<()> {
-        let mut sets = vec!["timezone = if_not_exists(timezone, :default_tz)", "daily_time = if_not_exists(daily_time, :default_time)"];
+        // `timezone` is a DynamoDB reserved word, so it goes through a #name placeholder.
+        // DynamoDB also rejects values the expression doesn't use, so each value is only added
+        // with the clause that uses it.
+        let (tz_clause, tz_value) = match &setup.timezone {
+            Some(tz) => ("#tz = :tz", tz.clone()),
+            None => ("#tz = if_not_exists(#tz, :tz)", "UTC".to_string()),
+        };
+        let (time_clause, time_value) = match &setup.daily_time {
+            Some(time) => ("daily_time = :time", time.clone()),
+            None => ("daily_time = if_not_exists(daily_time, :time)", "09:00".to_string()),
+        };
+        let mut sets = vec![tz_clause, time_clause];
         let mut request = self.config.client()
             .update_item()
             .table_name(self.config.name())
             .set_key(Some(self.config.key(guild_id)?))
-            .expression_attribute_values(":default_tz", AttributeValue::S("UTC".into()))
-            .expression_attribute_values(":default_time", AttributeValue::S("09:00".into()));
-
-        // A setting given now replaces the default above
-        if let Some(tz) = &setup.timezone {
-            sets[0] = "timezone = :tz";
-            request = request.expression_attribute_values(":tz", AttributeValue::S(tz.clone()));
-        }
-        if let Some(time) = &setup.daily_time {
-            sets[1] = "daily_time = :time";
-            request = request.expression_attribute_values(":time", AttributeValue::S(time.clone()));
-        }
+            .expression_attribute_names("#tz", "timezone")
+            .expression_attribute_values(":tz", AttributeValue::S(tz_value))
+            .expression_attribute_values(":time", AttributeValue::S(time_value));
         if let Some(id) = setup.census_channel_id {
             sets.push("census_channel_id = :census");
             request = request.expression_attribute_values(":census", AttributeValue::N(id.to_string()));

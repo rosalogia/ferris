@@ -165,7 +165,7 @@ impl Bot {
             Err(e) => match e.downcast_ref::<UserError>() {
                 Some(UserError(message)) => respond::ephemeral(message),
                 None => {
-                    error!(module, "Error handling interaction: {}", e);
+                    error!(module, "Error handling interaction: {}", describe(e.as_ref()));
                     respond::ephemeral("❌ Something went wrong. Please try again.")
                 }
             },
@@ -181,7 +181,7 @@ impl Bot {
                 join_all(self.registry.modules().map(|module| async move {
                     let ctx = self.ctx(module);
                     if let Err(e) = guarded(module.name(), module.on_tick(&ctx, now)).await {
-                        error!(module = module.name(), "Tick failed: {}", e);
+                        error!(module = module.name(), "Tick failed: {}", describe(e.as_ref()));
                     }
                 }))
                 .await;
@@ -195,7 +195,7 @@ impl Bot {
                 let result = guarded(module.name(), module.on_job(&ctx, job)).await;
 
                 if let Err(e) = &result {
-                    error!(module = name, "Job failed: {}", e);
+                    error!(module = name, "Job failed: {}", describe(e.as_ref()));
                     // Don't leave a deferred interaction "thinking" forever
                     if let Some(followup) = followup {
                         let message = match e.downcast_ref::<UserError>() {
@@ -211,6 +211,22 @@ impl Bot {
             }
         }
     }
+}
+
+/// An error and its chain of causes. Some errors only say what kind of failure happened (the AWS
+/// SDK's is just "service error") and put the detail in their source.
+pub fn describe(error: &(dyn std::error::Error + 'static)) -> String {
+    let mut message = error.to_string();
+    let mut source = error.source();
+    while let Some(cause) = source {
+        let text = cause.to_string();
+        if !message.contains(&text) {
+            message.push_str(": ");
+            message.push_str(&text);
+        }
+        source = cause.source();
+    }
+    message
 }
 
 /// Run a module handler inside a `module` span, so its log lines can be filtered by module, and
@@ -268,6 +284,24 @@ mod tests {
         assert!(registry(vec![Named("Bad:Name", &[])]).is_err());
         assert!(registry(vec![Named("", &[])]).is_err());
         assert!(registry(vec![Named("a-very-long-module-name-xyz", &[])]).is_err());
+    }
+
+    #[test]
+    fn describes_the_cause_chain() {
+        #[derive(Debug)]
+        struct Outer(std::io::Error);
+        impl std::fmt::Display for Outer {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("service error")
+            }
+        }
+        impl std::error::Error for Outer {
+            fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+                Some(&self.0)
+            }
+        }
+        let error = Outer(std::io::Error::other("ValidationException: reserved keyword: timezone"));
+        assert_eq!(describe(&error), "service error: ValidationException: reserved keyword: timezone");
     }
 
     #[tokio::test]
