@@ -90,6 +90,74 @@ Resources:
         - Key: ferris:module
           Value: checkin
 
+  BirthdaysConfigTable:
+    Type: AWS::DynamoDB::Table
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      TableName: !Sub ${AWS::StackName}-birthdays.config
+      BillingMode: PAY_PER_REQUEST
+      DeletionProtectionEnabled: true
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
+      AttributeDefinitions:
+        - AttributeName: guild_id
+          AttributeType: N
+      KeySchema:
+        - AttributeName: guild_id
+          KeyType: HASH
+      Tags:
+        - Key: ferris:module
+          Value: birthdays
+
+  BirthdaysBirthdaysTable:
+    Type: AWS::DynamoDB::Table
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      TableName: !Sub ${AWS::StackName}-birthdays.birthdays
+      BillingMode: PAY_PER_REQUEST
+      DeletionProtectionEnabled: true
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
+      AttributeDefinitions:
+        - AttributeName: guild_id
+          AttributeType: N
+        - AttributeName: user_id
+          AttributeType: N
+      KeySchema:
+        - AttributeName: guild_id
+          KeyType: HASH
+        - AttributeName: user_id
+          KeyType: RANGE
+      Tags:
+        - Key: ferris:module
+          Value: birthdays
+
+  BirthdaysRemindersTable:
+    Type: AWS::DynamoDB::Table
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      TableName: !Sub ${AWS::StackName}-birthdays.reminders
+      BillingMode: PAY_PER_REQUEST
+      DeletionProtectionEnabled: true
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
+      AttributeDefinitions:
+        - AttributeName: guild_id
+          AttributeType: N
+        - AttributeName: user_id
+          AttributeType: N
+      KeySchema:
+        - AttributeName: guild_id
+          KeyType: HASH
+        - AttributeName: user_id
+          KeyType: RANGE
+      Tags:
+        - Key: ferris:module
+          Value: birthdays
+
   # END MODULE TABLES
 
   # Discord Interactions Endpoint: slash commands, buttons and modals

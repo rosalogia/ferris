@@ -99,6 +99,33 @@ If =on_job= returns an error for a deferred job, the core replaces "thinking…"
 message, so users are never left waiting. =ctx.enqueue(payload)= queues a job with no interaction
 attached.
 
+** Subcommands
+Group related commands under one name; this also saves on Discord's 100-command limit. Declare
+them as =SubCommand= options, then read the one that was used:
+
+#+BEGIN_SRC rust
+match options::subcommand(command) {
+    Some(("roll", opts)) => {
+        let sides = options::integer(opts, "sides")?;   // the subcommand's own options
+        ...
+    }
+    ...
+}
+#+END_SRC
+
+** Sending files
+A response can't carry a file directly. Defer instead, and attach the file when the job edits the
+response:
+
+#+BEGIN_SRC rust
+let response = EditInteractionResponse::new()
+    .content("Here you go")
+    .new_attachment(CreateAttachment::bytes(data, "export.csv"));
+job.followup.unwrap().edit_with(ctx.http(), response).await
+#+END_SRC
+
+=modules/birthdays= does this for its calendar file.
+
 ** Errors
 Handlers return =ferris_core::Result=, and =?= works on almost anything. Errors are logged, and the
 user sees a generic "something went wrong". To show the user a specific message instead, return a

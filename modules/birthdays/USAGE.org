@@ -1,0 +1,56 @@
+#+TITLE: Birthdays
+
+Keeps track of members' birthdays, so people can import them into their calendar, get a DM
+before someone's birthday, and see the bot wish them a happy birthday on the day.
+
+* Where birthdays come from
+- *#census*: members often mention their birthday when they introduce themselves. The bot reads
+  new #census posts every few minutes, and Claude Haiku (an AI model, through Anthropic's API)
+  picks out each poster's own birthday. It only records the month and day, never the year. It
+  skips dates it can't be sure of, such as =3/4=, which could be March 4 or April 3.
+- *=/birthday set=*: members can set their own, and that always takes priority over #census.
+
+* Commands
+| Command               | What it does                                                          |
+|-----------------------+-----------------------------------------------------------------------|
+| =/birthday set=       | Set your birthday (month and day)                                     |
+| =/birthday remove=    | Forget your birthday and stop reading it from #census                 |
+| =/birthday show=      | Show your birthday, or someone else's                                 |
+| =/birthday upcoming=  | Birthdays in the next 30 days                                         |
+| =/birthday calendar=  | A calendar file (=.ics=) with everyone's birthdays, to import into Google, Apple or Outlook Calendar |
+| =/birthday reminders= | Get a DM a month, a week and/or a day before each birthday            |
+| =/birthday setup=     | Admins: census channel, happy-birthday channel, time and timezone     |
+
+Every reply is private to the person who ran the command.
+
+*Reminders* arrive as DMs, so members need DMs from server members turned on. They go out at
+the server's configured time, on the server's calendar day. A month before means the same date a
+month earlier.
+
+*Happy-birthday posts* go to the configured channel at the configured time, mentioning everyone
+whose birthday it is. They're skipped for people who have left the server.
+
+*February 29* birthdays are celebrated on February 28 in non-leap years.
+
+* Privacy
+- Only the month and day are stored, never the year, so ages aren't exposed.
+- The text of #census posts is sent to Anthropic's API so the birthdays can be read out of it.
+  Nothing else is sent.
+- =/birthday remove= deletes the stored date. Your birthday then won't be read from #census
+  again, and you won't appear in reminders, the calendar or birthday posts.
+- People who can see the server can look up birthdays with =/birthday show=, =upcoming= and
+  =calendar=, just as they could read #census itself.
+
+* Setup (maintainers)
+1. Turn on the *Message Content* intent in the Discord Developer Portal (Bot → Privileged
+   Gateway Intents). Without it, Discord gives the bot empty text for #census posts.
+2. Make sure the bot can see #census and read its history.
+3. Store an Anthropic API key as a module secret:
+   #+BEGIN_SRC sh
+   aws ssm put-parameter --type SecureString --name /ferris/modules/birthdays/anthropic-api-key --value '…'
+   #+END_SRC
+4. As a server admin, run
+   =/birthday setup census-channel:#census announce-channel:#… time:09:00 timezone:America/New_York=.
+   The first scan works through the whole #census history, 100 posts at a time.
+
+*Cost*: reading posts with Claude Haiku costs a fraction of a cent per hundred posts.
