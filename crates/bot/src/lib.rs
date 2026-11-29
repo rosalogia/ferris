@@ -8,6 +8,7 @@ pub fn modules() -> Vec<Box<dyn Module>> {
     vec![
         Box::new(ferris_ping::Ping),
         Box::new(ferris_checkin::Checkin),
+        Box::new(ferris_birthdays::Birthdays),
     ]
 }
 

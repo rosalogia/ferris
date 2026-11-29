@@ -17,6 +17,7 @@ lambda_runtime.workspace = true
 # Installed modules: add yours here and in src/lib.rs
 ferris-ping = { path = "../../modules/ping" }
 ferris-checkin = { path = "../../modules/checkin" }
+ferris-birthdays = { path = "../../modules/birthdays" }
 
 [[bin]]
 name = "interactions"

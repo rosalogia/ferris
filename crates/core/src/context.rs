@@ -2,7 +2,7 @@ use crate::{schema, worker::WorkerEvent, Result, Services, Table, TableDef};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::{collections::HashMap, sync::Arc};
 use serenity::{
-    builder::{CreateInteractionResponse, CreateInteractionResponseMessage, EditInteractionResponse},
+    builder::{Builder, CreateInteractionResponse, CreateInteractionResponseMessage, EditInteractionResponse},
     http::Http,
     model::{
         application::{CommandInteraction, ComponentInteraction, ModalInteraction},
@@ -122,10 +122,11 @@ impl Followup {
         self.edit_with(http, EditInteractionResponse::new().content(content)).await
     }
 
-    /// Replace the deferred "thinking…" response (content, embeds, components, …)
+    /// Replace the deferred "thinking…" response (content, embeds, components, …). Files added
+    /// with `EditInteractionResponse::new_attachment` are uploaded with it.
     pub async fn edit_with(&self, http: &Http, response: EditInteractionResponse) -> Result<()> {
         http.set_application_id(ApplicationId::new(self.application_id));
-        http.edit_original_interaction_response(&self.token, &response, Vec::new()).await?;
+        response.execute(http, &self.token).await?;
         Ok(())
     }
 }
