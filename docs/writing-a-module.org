@@ -241,7 +241,10 @@ leaving out the sort value, is a clear error rather than a confusing DynamoDB on
   are deleted by DynamoDB, usually within a day or two. Good for cooldowns and caches, but check
   the time yourself if it has to be exact.
 - *Anything else* :: =table.client()=, =table.name()= and =table.key(key)= give raw DynamoDB
-  access for update expressions, transactions and batch operations.
+  access for update expressions, transactions and batch operations. In raw expressions, refer to
+  attributes named with common words through =#name= placeholders: hundreds of words are
+  reserved, including =name=, =date=, =time=, =timezone=, =status=, =source=, =user= and
+  =count=. Also only pass values the expression uses, or DynamoDB rejects the request.
   =modules/checkin/src/store.rs= has examples.
 
 Store Discord IDs as =u64= (=Attr::number=). DynamoDB numbers hold them exactly.

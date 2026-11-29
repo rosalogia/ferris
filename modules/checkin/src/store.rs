@@ -49,10 +49,12 @@ impl Store {
             .table_name(self.guilds.name())
             .set_key(Some(self.guilds.key(config.guild_id)?))
             .update_expression(
-                "SET checkin_channel_id = :channel, timezone = :timezone, daily_time = :time, \
+                "SET checkin_channel_id = :channel, #tz = :timezone, daily_time = :time, \
                  created_at = if_not_exists(created_at, :created_at), updated_at = :updated_at",
             )
             .expression_attribute_values(":channel", serde_dynamo::to_attribute_value(config.checkin_channel_id)?)
+            // `timezone` is a DynamoDB reserved word
+            .expression_attribute_names("#tz", "timezone")
             .expression_attribute_values(":timezone", AttributeValue::S(config.timezone.clone()))
             .expression_attribute_values(":time", AttributeValue::S(config.daily_time.clone()))
             .expression_attribute_values(":created_at", serde_dynamo::to_attribute_value(config.created_at)?)
