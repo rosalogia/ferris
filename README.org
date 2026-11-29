@@ -147,7 +147,7 @@ The workflow authenticates to AWS with GitHub's OIDC tokens, so no AWS keys are 
 #+BEGIN_SRC sh
 aws cloudformation deploy --stack-name ferris-github-deploy \
   --template-file ci/github-deploy.yaml --capabilities CAPABILITY_NAMED_IAM \
-  --parameter-overrides GitHubRepo=<owner>/ferris
+  --parameter-overrides GitHubSubjectPrefix="$(gh api repos/<owner>/ferris/actions/oidc/customization/sub --jq .sub_claim_prefix)"
 #+END_SRC
 - =ferris-github-deploy=: assumable only by workflows on =main= of the repo. It can only run
   CloudFormation on this stack, upload build artifacts, and read the bot token.
@@ -159,6 +159,10 @@ pass =CreateOidcProvider=false= if something else in the account already made it
 
 Store the two output role ARNs as the repository variables =AWS_DEPLOY_ROLE_ARN= and
 =CFN_EXECUTION_ROLE_ARN=. Pull requests from forks run tests but can't deploy.
+
+The deploy role trusts GitHub's /immutable/ subject claim, which names the owner and repository
+by numeric ID (=repo:rosalogia@66163965/ferris@1477071728:ref:refs/heads/main=). A renamed,
+transferred or recreated repository therefore can't deploy until the parameter is updated.
 
 The deploy job compiles everything before it loads AWS credentials, so code that runs at build
 time (build scripts, proc macros, including any from a new dependency) never sees them. Only the
@@ -173,6 +177,11 @@ ruleset targeting the default branch with:
   reviewable push*
 - *Require status checks to pass*: =ci=
 - *Block force pushes* and *Restrict deletions*
+
+GitHub doesn't let you approve your own pull request, so repository admins may bypass the
+review requirement, but only through a pull request and only once =ci= passes: tick *Merge
+without waiting for requirements to be met* on the PR, or run =gh pr merge <n> --admin=. Direct
+pushes and force pushes stay blocked for everyone.
 
 =.github/CODEOWNERS= decides whose approval counts. Everything shared, including =Cargo.lock= (so
 every new dependency) and installing a new module, needs the maintainer. A module's author can
