@@ -61,7 +61,7 @@ impl Module for Checkin {
             "register-goal" => user::register_goal(&store, command).await,
             "edit-goal" => user::edit_goal(&store, command).await,
             "deregister" => user::deregister(&store, command).await,
-            "stats" => user::stats(&store, command).await,
+            "stats" => user::stats(ctx, &store, command).await,
             "thread-checkins" => user::thread_checkins(&store, command).await,
             "set-checkin-channel" => admin::set_channel(&store, command).await,
             "set-checkin-time" => admin::set_checkin_time(&store, command).await,
