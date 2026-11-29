@@ -16,7 +16,8 @@ Parameters:
   IdentityStoreId:
     Type: String
     Description: Identity Center identity store ID (aws sso-admin list-instances)
-    AllowedPattern: ^d-[0-9a-f]+$
+    # Older instances use d-xxxxxxxxxx; newer ones a UUID
+    AllowedPattern: ^(d-[0-9a-f]+|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$
   FerrisAccountId:
     Type: String
     Description: ID of the AWS account the ferris stack runs in
