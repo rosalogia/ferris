@@ -12,6 +12,45 @@ use serenity::{
 use std::collections::HashSet;
 use tracing::{info, debug, warn};
 
+/// Users (not bots) who replied in a daily post's thread within its 24-hour window. Reads at most
+/// `max_pages` pages of 100 messages, newest first.
+pub async fn thread_repliers(http: &Http, post: &DailyPost, max_pages: usize) -> Result<HashSet<UserId>> {
+    let mut repliers: HashSet<UserId> = HashSet::new();
+    let Some(thread_id) = post.thread_id.map(ChannelId::new) else {
+        return Ok(repliers);
+    };
+    let deadline = post.posted_at + Duration::hours(24);
+
+    let mut before: Option<MessageId> = None;
+    for _ in 0..max_pages {
+        let mut request = GetMessages::new().limit(100);
+        if let Some(id) = before {
+            request = request.before(id);
+        }
+        let page = thread_id.messages(http, request).await?;
+
+        for msg in &page {
+            if msg.author.bot {
+                continue;
+            }
+            let message_time = chrono::DateTime::<Utc>::from_timestamp(msg.timestamp.unix_timestamp(), 0)
+                .unwrap_or_else(Utc::now);
+            if message_time > deadline {
+                continue;
+            }
+            repliers.insert(msg.author.id);
+        }
+
+        // Messages come back newest first; stop once a page isn't full
+        match page.last() {
+            Some(oldest) if page.len() == 100 => before = Some(oldest.id),
+            _ => break,
+        }
+    }
+
+    Ok(repliers)
+}
+
 /// Result of attempting to record a check-in
 pub enum CheckinOutcome {
     CheckedIn { streak: u32 },
@@ -34,40 +73,7 @@ impl StreakManager {
     /// Credit check-ins for replies in a daily post's thread.
     /// Runs before the next daily post, since thread messages are read in a batch rather than live.
     pub async fn process_thread_replies(&self, http: &Http, guild_id: u64, post: &DailyPost) -> Result<u32> {
-        let thread_id = match post.thread_id {
-            Some(id) => ChannelId::new(id),
-            None => return Ok(0),
-        };
-        let deadline = post.posted_at + Duration::hours(24);
-
-        // Find users who replied within 24 hours of the post
-        let mut repliers: HashSet<UserId> = HashSet::new();
-        let mut before: Option<MessageId> = None;
-        loop {
-            let mut request = GetMessages::new().limit(100);
-            if let Some(id) = before {
-                request = request.before(id);
-            }
-            let page = thread_id.messages(http, request).await?;
-
-            for msg in &page {
-                if msg.author.bot {
-                    continue;
-                }
-                let message_time = chrono::DateTime::<Utc>::from_timestamp(msg.timestamp.unix_timestamp(), 0)
-                    .unwrap_or_else(Utc::now);
-                if message_time > deadline {
-                    continue;
-                }
-                repliers.insert(msg.author.id);
-            }
-
-            // Messages come back newest first; stop once a page isn't full
-            match page.last() {
-                Some(oldest) if page.len() == 100 => before = Some(oldest.id),
-                _ => break,
-            }
-        }
+        let repliers = thread_repliers(http, post, usize::MAX).await?;
 
         let mut credited = 0;
         for user_id in repliers {

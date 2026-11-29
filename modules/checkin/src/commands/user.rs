@@ -2,10 +2,11 @@ use serenity::{
     builder::{CreateCommand, CreateCommandOption, CreateEmbed, CreateInteractionResponse},
     model::application::{CommandInteraction, CommandOptionType},
 };
-use crate::{data::UserData, store::Store};
-use chrono::Utc;
-use ferris_core::{options, respond, user_error, Result};
-use tracing::{info, error};
+use crate::{data::UserData, store::Store, streaks::thread_repliers};
+use chrono::{DateTime, Duration, Utc};
+use ferris_core::{options, respond, user_error, Ctx, Result};
+use serenity::model::id::UserId;
+use tracing::{info, error, warn};
 
 pub fn register_goal_command() -> CreateCommand {
     CreateCommand::new("register-goal")
@@ -183,11 +184,29 @@ pub async fn deregister(
     Ok(respond::message(&message))
 }
 
+/// How far `/stats` reads back through a busy thread, keeping the command well inside Discord's
+/// 3-second deadline
+const STATS_THREAD_PAGES: usize = 5;
+
+/// The "Today's Check-in" text. Thread replies aren't credited until the next daily post, so a
+/// reply in the thread is shown as pending rather than missing.
+fn checkin_status(checked_in: bool, replied_in_thread: bool, deadline: DateTime<Utc>, now: DateTime<Utc>) -> String {
+    if checked_in {
+        "✅ Complete".to_string()
+    } else if replied_in_thread {
+        format!("✅ Replied in the thread\nCounts toward the streak when the next daily post goes out (<t:{}:R>)", deadline.timestamp())
+    } else if deadline > now {
+        format!("⏳ Not yet complete\n**Streak expires:** <t:{}:R>", deadline.timestamp())
+    } else {
+        "❌ Missed (deadline passed)".to_string()
+    }
+}
+
 pub async fn stats(
+    ctx: &Ctx,
     store: &Store,
     command: &CommandInteraction,
 ) -> Result<CreateInteractionResponse> {
-    use chrono::Duration;
     use serenity::model::application::CommandDataOptionValue;
 
     let guild_id = options::guild_id(command)?.get();
@@ -242,27 +261,19 @@ pub async fn stats(
 
     // Check-in status field
     let checkin_status = if let Some(daily_post) = store.get_post(guild_id).await? {
-        let now = Utc::now();
+        let checked_in = user.last_checkin_date
+            .is_some_and(|last_checkin| last_checkin >= daily_post.cycle_date);
 
-        // Check if user has checked in on the current post
-        let has_checked_in_today = user.last_checkin_date
-            .map(|last_checkin| last_checkin >= daily_post.cycle_date)
-            .unwrap_or(false);
-
-        if has_checked_in_today {
-            "✅ Complete".to_string()
-        } else {
-            // Calculate time remaining
-            let deadline = daily_post.posted_at + Duration::hours(24);
-            let time_remaining = deadline.signed_duration_since(now);
-
-            if time_remaining.num_seconds() > 0 {
-                let deadline_unix = deadline.timestamp();
-                format!("⏳ Not yet complete\n**Streak expires:** <t:{}:R>", deadline_unix)
-            } else {
-                "❌ Missed (deadline passed)".to_string()
+        // Thread replies are only credited at the next daily post, so look for one now
+        let replied_in_thread = !checked_in && user.thread_checkins && match thread_repliers(ctx.http(), &daily_post, STATS_THREAD_PAGES).await {
+            Ok(repliers) => repliers.contains(&UserId::new(target_user_id)),
+            Err(e) => {
+                warn!("Couldn't read the daily thread for /stats in guild {}: {}", guild_id, e);
+                false
             }
-        }
+        };
+
+        checkin_status(checked_in, replied_in_thread, daily_post.posted_at + Duration::hours(24), Utc::now())
     } else {
         "No daily post yet for today".to_string()
     };
@@ -302,4 +313,28 @@ pub async fn thread_checkins(
         "Your replies in the daily thread will no longer count as check-ins. Use the 🔥 **Check in** button to keep your streak."
     };
     Ok(respond::ephemeral(message))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn utc(s: &str) -> DateTime<Utc> {
+        s.parse().unwrap()
+    }
+
+    #[test]
+    fn checkin_status_text() {
+        let deadline = utc("2026-11-30T02:00:00Z");
+        let before = utc("2026-11-29T22:00:00Z");
+        let after = utc("2026-11-30T02:05:00Z");
+
+        assert_eq!(checkin_status(true, false, deadline, before), "✅ Complete");
+        // A thread reply shows as counted-later, not as missing, even past the deadline: it was
+        // made within the window and is credited when the next post goes out
+        assert!(checkin_status(false, true, deadline, before).starts_with("✅ Replied in the thread"));
+        assert!(checkin_status(false, true, deadline, after).starts_with("✅ Replied in the thread"));
+        assert!(checkin_status(false, false, deadline, before).starts_with("⏳ Not yet complete"));
+        assert_eq!(checkin_status(false, false, deadline, after), "❌ Missed (deadline passed)");
+    }
 }
