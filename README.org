@@ -11,7 +11,7 @@ To add a feature, see [[file:docs/writing-a-module.org][Writing a module]].
 |-----------+----------------------------------------------------------+---------------------------------------------------------------------------------------------------------------|
 | =ping=    | Health check; the example to copy for new modules        | =/ping=                                                                                                       |
 | =checkin= | Daily check-in posts with goals and streaks ([[file:modules/checkin/USAGE.org][usage]]) | =/register-goal= =/edit-goal= =/deregister= =/stats= =/thread-checkins= =/set-checkin-channel= =/set-checkin-time= =/trigger-checkin= |
-| =birthdays= | Birthdays read from #census: calendar export, DM reminders, birthday wishes ([[file:modules/birthdays/USAGE.org][usage]]) | =/birthday= (=set= =remove= =show= =upcoming= =calendar= =reminders= =setup=) |
+| =birthdays= | Birthdays read from #census: calendar export, DM reminders, birthday wishes ([[file:modules/birthdays/USAGE.org][usage]]) | =/birthday= (=set= =remove= =show= =list= =upcoming= =calendar= =reminders= =setup=) |
 
 * Architecture
 

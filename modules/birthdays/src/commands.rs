@@ -1,6 +1,7 @@
 //! /birthday and its subcommands
 
 use crate::{
+    view::{self, View},
     census::API_KEY_SECRET,
     daily::local_now,
     data::{Birthday, Reminders, Source},
@@ -8,11 +9,11 @@ use crate::{
     store::{Setup, Store},
     Job,
 };
-use chrono::{NaiveDate, NaiveTime, Utc};
+use chrono::{Datelike, NaiveDate, NaiveTime, Utc};
 use chrono_tz::Tz;
 use ferris_core::{options::{self, Opts}, respond, user_error, Ctx, Result};
 use serenity::{
-    builder::{CreateCommand, CreateCommandOption, CreateInteractionResponse},
+    builder::{CreateActionRow, CreateCommand, CreateCommandOption, CreateEmbed, CreateInteractionResponse, CreateInteractionResponseMessage},
     model::{
         application::{CommandInteraction, CommandOptionType},
         channel::ChannelType,
@@ -46,6 +47,7 @@ pub fn command() -> CreateCommand {
         .add_option(sub("remove", "Forget your birthday, and don't read it from #census again"))
         .add_option(sub("show", "Show someone's birthday")
             .add_sub_option(CreateCommandOption::new(CommandOptionType::User, "user", "Whose birthday (defaults to yours)")))
+        .add_option(sub("list", "Browse everyone's birthdays by month"))
         .add_option(sub("upcoming", "Birthdays in the next 30 days"))
         .add_option(sub("calendar", "Get a calendar file with everyone's birthdays, to import into your calendar app"))
         .add_option(sub("reminders", "Choose when to get a DM before someone's birthday")
@@ -89,6 +91,7 @@ pub async fn handle(ctx: &Ctx, store: &Store, command: &CommandInteraction) -> R
         "set" => set(store, command, guild_id, opts).await,
         "remove" => remove(store, command, guild_id).await,
         "show" => show(store, command, guild_id, opts).await,
+        "list" => list(ctx, store, guild_id).await,
         "upcoming" => upcoming(ctx, store, guild_id).await,
         "calendar" => ctx.defer(command, Job::Calendar { guild_id }, true).await,
         "reminders" => reminders(store, command, guild_id, opts).await,
@@ -181,6 +184,30 @@ pub fn upcoming_list(birthdays: &[Birthday], today: NaiveDate, days: i64) -> Vec
         .collect();
     list.sort();
     list
+}
+
+/// The server's local date
+async fn today(store: &Store, guild_id: u64) -> Result<NaiveDate> {
+    Ok(match store.get_config(guild_id).await? {
+        Some(config) => local_now(&config, Utc::now())?.0,
+        None => Utc::now().date_naive(),
+    })
+}
+
+/// The /birthday list embed and buttons for `view`
+pub async fn list_view(ctx: &Ctx, store: &Store, guild_id: u64, view: Option<View>) -> Result<(CreateEmbed, Vec<CreateActionRow>)> {
+    let today = today(store, guild_id).await?;
+    let members = view::members(ctx, guild_id).await?;
+    let birthdays = store.list_birthdays(guild_id).await?;
+    let view = view.unwrap_or(View::Month(today.month()));
+    Ok(view::render(view, &birthdays, &members, today, &|id| ctx.custom_id(id)))
+}
+
+async fn list(ctx: &Ctx, store: &Store, guild_id: u64) -> Result<CreateInteractionResponse> {
+    let (embed, components) = list_view(ctx, store, guild_id, None).await?;
+    Ok(CreateInteractionResponse::Message(
+        CreateInteractionResponseMessage::new().ephemeral(true).embed(embed).components(components),
+    ))
 }
 
 /// /birthday upcoming checks membership one by one within Discord's 3-second deadline, so it
@@ -312,6 +339,6 @@ mod tests {
     fn command_definition_is_valid() {
         let json = serde_json::to_value(command()).unwrap();
         assert_eq!(json["name"], "birthday");
-        assert_eq!(json["options"].as_array().unwrap().len(), 7);
+        assert_eq!(json["options"].as_array().unwrap().len(), 8);
     }
 }
