@@ -20,6 +20,7 @@ before someone's birthday, and see the bot wish them a happy birthday on the day
 | =/birthday set=       | Set your birthday (month and day)                                     |
 | =/birthday remove=    | Forget your birthday and stop reading it from #census                 |
 | =/birthday show=      | Show your birthday, or someone else's                                 |
+| =/birthday list=      | Browse birthdays month by month, plus a page of members whose birthday isn't known |
 | =/birthday upcoming=  | Birthdays in the next 30 days                                         |
 | =/birthday calendar=  | A calendar file (=.ics=) with everyone's birthdays, to import into Google, Apple or Outlook Calendar |
 | =/birthday reminders= | Get a DM a month, a week and/or a day before each birthday            |
@@ -53,6 +54,8 @@ stay in case they come back.
 1. Turn on the *Message Content* intent in the Discord Developer Portal (Bot → Privileged
    Gateway Intents). Without it, Discord gives the bot empty text for #census posts.
 2. Make sure the bot can see #census and read its history.
+   Also turn on the *Server Members* intent (same page as Message Content); =/birthday list=
+   needs the member list.
 3. Store an Anthropic API key as a module secret:
    #+BEGIN_SRC sh
    aws ssm put-parameter --type SecureString --name /ferris/modules/birthdays/anthropic-api-key --value '…'

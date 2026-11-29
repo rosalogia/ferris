@@ -11,12 +11,13 @@ pub mod dates;
 pub mod extract;
 pub mod ics;
 pub mod store;
+pub mod view;
 
 use chrono::{DateTime, NaiveDate, Utc};
 use ferris_core::{async_trait, respond, Ctx, Module, Result, TableDef};
 use serde::{Deserialize, Serialize};
 use serenity::{
-    builder::{CreateAttachment, CreateCommand, CreateInteractionResponse, EditInteractionResponse},
+    builder::{CreateAttachment, CreateCommand, CreateInteractionResponse, CreateInteractionResponseMessage, EditInteractionResponse},
     model::{application::{CommandInteraction, ComponentInteraction}, id::GuildId},
 };
 use store::Store;
@@ -57,7 +58,16 @@ impl Module for Birthdays {
     }
 
     async fn on_component(&self, ctx: &Ctx, component: &ComponentInteraction, id: &str) -> Result<CreateInteractionResponse> {
-        Ok(confirm::handle(&Store::new(ctx)?, component, id).await?
+        let store = Store::new(ctx)?;
+        // /birthday list navigation: redraw the same message
+        if let Some(view) = view::View::parse(id) {
+            let guild_id = component.guild_id.ok_or("List button outside a server")?.get();
+            let (embed, components) = commands::list_view(ctx, &store, guild_id, Some(view)).await?;
+            return Ok(CreateInteractionResponse::UpdateMessage(
+                CreateInteractionResponseMessage::new().embed(embed).components(components),
+            ));
+        }
+        Ok(confirm::handle(&store, component, id).await?
             .unwrap_or_else(|| respond::ephemeral("This button isn't available any more.")))
     }
 
