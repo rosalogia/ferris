@@ -1,0 +1,9 @@
+[package]
+name = "ferris-ping"
+description = "Minimal example module: /ping, with a button"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+ferris-core.workspace = true
+serenity.workspace = true

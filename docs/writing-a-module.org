@@ -1,0 +1,315 @@
+#+TITLE: Writing a ferris module
+
+A module is a Rust crate under =modules/= that implements the =Module= trait from
+=ferris-core=. The core handles everything shared: verifying Discord's requests, routing each
+interaction to the module that owns it, storage, scheduling and background jobs. Your module only
+deals with its own commands.
+
+* Quick start
+
+1. Copy the example module:
+   #+BEGIN_SRC sh
+   cp -r modules/ping modules/dice
+   #+END_SRC
+2. In =modules/dice/Cargo.toml=, rename the package (=ferris-dice=). Take shared dependencies from
+   the workspace (=chrono.workspace = true=) rather than pinning your own versions.
+3. Rename the struct and set =name()= to a short, unique, lowercase ID (="dice"=, at most 24
+   characters). It names your tables and prefixes your button IDs, so don't change it once the
+   module is deployed.
+4. Install it in =crates/bot=: add =ferris-dice = { path = "../../modules/dice" }= to its
+   =Cargo.toml= and =Box::new(ferris_dice::Dice)= to =modules()= in =src/lib.rs=. If it declares
+   tables, run =cargo run --bin gen-template=.
+5. =cargo test --workspace= (which also checks that your command names don't clash with other
+   modules') and =cargo clippy --workspace --all-targets -- -D warnings=, then open a pull request.
+   Once it's merged to =main=, CI deploys it and registers the commands.
+
+* What a module can and can't do
+ferris has no live connection to Discord (no gateway). Discord sends it HTTP requests only when
+someone uses the bot. So a module can respond to:
+
+- slash commands, and user/message context-menu commands
+- buttons, select menus and modals on messages it sent
+- autocomplete while someone types a command option
+
+and it can act on its own once a minute (=on_tick=), using Discord's REST API (=ctx.http()=):
+posting, editing, creating threads, reading channel history, managing roles, and so on.
+
+It *can't* react to things as they happen: new messages, reactions, members joining or
+leaving, presence or voice. Design around commands and buttons, or poll with =on_tick= (e.g.
+read a channel's recent messages each minute). Ask before starting a module that needs live
+events. That would need a different, always-on architecture.
+
+** Shared limits
+Everything runs as one bot, so a few limits are shared by all modules:
+
+- *Commands*: Discord allows 100 global slash commands per bot, total. Prefer one command with
+  subcommands (=/dice roll=, =/dice stats=) over many top-level ones.
+- *Discord rate limits* apply to the bot as a whole. A module that sends hundreds of requests can
+  get every module rate-limited. Batch your work, and spread it over ticks or jobs.
+- *Ticks*: all modules' =on_tick= run together in one invocation with two minutes in total. Keep
+  yours to a quick check, and =ctx.enqueue= anything heavy.
+- *Cost*: the whole account has a $2.50/month budget, and going over it *pauses the bot for
+  everyone* until a maintainer resumes it. Normal use is ~$0. What costs money is doing a lot
+  of work all the time, e.g. scanning a large table every minute, or a job that queues itself in
+  a loop.
+- *Errors*: lines logged at =ERROR= (and failed handlers) count toward an alarm that emails the
+  maintainer. Use =error!= for real problems, and =warn!= or =info!= for expected ones like a
+  user typing something invalid.
+
+* The Module trait
+
+Every method except =name= has a default, so implement only what you need.
+
+| Method            | Called when                                         | Returns                    |
+|-------------------+-----------------------------------------------------+----------------------------|
+| =name=            | always                                              | your module's ID           |
+| =commands=        | at startup and when commands are registered         | your slash commands        |
+| =tables=          | at startup and by =gen-template=                    | your DynamoDB tables       |
+| =on_command=      | someone uses one of your commands                   | the response               |
+| =on_autocomplete= | someone types an option with autocomplete           | the suggestions            |
+| =on_component=    | someone clicks one of your buttons or select menus  | the response               |
+| =on_modal=        | someone submits one of your modals                  | the response               |
+| =on_tick=         | once a minute                                       | =Ok(())=                   |
+| =on_job=          | a job you queued runs                               | =Ok(())=                   |
+
+=modules/ping= is the smallest working example, and =modules/checkin= uses everything.
+
+** Responding
+Handlers return a serenity =CreateInteractionResponse=. =ferris_core::respond= has shorthands:
+=respond::message("hi")= (visible to everyone), =respond::ephemeral("hi")= (only the user sees it)
+and =respond::embed(embed)=.
+
+*Discord gives you 3 seconds to respond.* A couple of database calls is fine. For anything
+slower (posting several messages, calling an external API), defer:
+
+#+BEGIN_SRC rust
+async fn on_command(&self, ctx: &Ctx, command: &CommandInteraction) -> Result<CreateInteractionResponse> {
+    // Shows "thinking…" now; on_job gets the payload and has up to two minutes
+    ctx.defer(command, MyJob { query: "…".into() }, false).await
+}
+
+async fn on_job(&self, ctx: &Ctx, job: Job) -> Result<()> {
+    let MyJob { query } = job.parse()?;
+    let answer = do_slow_thing(&query).await?;
+    job.followup.unwrap().edit(ctx.http(), answer).await
+}
+#+END_SRC
+
+If =on_job= returns an error for a deferred job, the core replaces "thinking…" with an error
+message, so users are never left waiting. =ctx.enqueue(payload)= queues a job with no interaction
+attached.
+
+** Errors
+Handlers return =ferris_core::Result=, and =?= works on almost anything. Errors are logged, and the
+user sees a generic "something went wrong". To show the user a specific message instead, return a
+=UserError=:
+
+#+BEGIN_SRC rust
+return Err(user_error("You need to register first with /register-goal."));
+#+END_SRC
+
+The =ferris_core::options= helpers already do this, e.g. =options::guild_id(command)?= tells the
+user the command only works in a server.
+
+A panic in your module is caught and treated as an error. It won't take down other modules, but
+don't rely on that.
+
+** Buttons, select menus and modals
+Create custom IDs with =ctx.custom_id("vote:yes")=. It returns ="<module>:vote:yes"=, and when
+someone clicks, the core routes the interaction to your =on_component= with =id = "vote:yes"=.
+Custom IDs work in messages of any age, because the core keeps no state about them. That makes
+them a good place to encode what you need (=ctx.custom_id(&format!("vote:{poll_id}:yes"))=), within
+Discord's 100-character limit.
+
+** Storage
+Each module declares its own DynamoDB tables: as many as it needs, each with whatever primary
+key suits it. You write the declaration in Rust, and ferris turns it into the deployed tables
+and checks your reads and writes against it.
+
+*** Designing your tables
+DynamoDB isn't a relational database. You can only look items up efficiently by their key (or
+an index's key), so design each table around how you'll read it:
+
+1. *List your access patterns first*: "get a user's score in a server", "all scores in a
+   server", "top 10 by points in a server".
+2. *Choose the primary key* so the most common pattern is a direct lookup. The *partition key*
+   picks a group of items, and the optional *sort key* identifies and orders items within the
+   group. =guild_id= + =user_id= serves both "one user's score" and "everyone in a server".
+3. *Add a secondary index* for each other pattern. An index is another key over the same items,
+   e.g. =guild_id= + =points= for a leaderboard. Indexes are kept up to date automatically.
+4. *Use another table* for a different kind of thing with different lookups (=checkin= has
+   =guilds= and =users=).
+
+The primary key is permanent: a deploy that would change it fails rather than lose data. Get it
+right before merging, and fix mistakes with a new table. Indexes can be added or removed later,
+one per table per deploy.
+
+*** Declaring tables
+#+BEGIN_SRC rust
+use ferris_core::{Attr, IndexDef, TableDef};
+
+fn tables(&self) -> Vec<TableDef> {
+    vec![
+        TableDef::new("scores", Attr::number("guild_id"))     // partition key
+            .sort(Attr::number("user_id"))                     // optional sort key
+            .index(IndexDef::new("by-points", Attr::number("guild_id"))
+                .sort(Attr::number("points")))
+            .ttl("expires_at"),                                // optional expiry
+    ]
+}
+#+END_SRC
+
+Key attributes are =Attr::string=, =Attr::number= or =Attr::binary=, named as the fields appear in
+your serialized struct. Then regenerate the infrastructure and commit the result:
+
+#+BEGIN_SRC sh
+cargo run --bin gen-template   # updates the tables section of template.yaml
+#+END_SRC
+
+=cargo test= fails if you forget. Declarations are also checked for mistakes (an attribute used
+with two types, duplicate names, and so on) when the bot starts and in CI. Tables are deployed as
+=ferris-<module>.<table>=, with on-demand billing, point-in-time backups and deletion protection.
+
+*** Reading and writing
+Items are plain serde structs whose fields include the key attributes. Keys are passed as the
+partition value, or a =(partition, sort)= tuple, using integers, strings or Discord ID types
+(=GuildId=, =UserId=, …):
+
+#+BEGIN_SRC rust
+use ferris_core::{Condition, Query};
+
+#[derive(Serialize, Deserialize)]
+struct Score { guild_id: u64, user_id: u64, points: u32 }
+
+let scores = ctx.table("scores")?;
+scores.put(&Score { guild_id, user_id, points: 10 }).await?;          // key comes from the struct
+let mine: Option<Score> = scores.get((guild_id, user_id)).await?;
+let server: Vec<Score> = scores.query(Query::new(guild_id)).await?;   // every user in the server
+let top: Vec<Score> = scores
+    .query(Query::new(guild_id).index("by-points").descending().limit(10))
+    .await?;
+scores.delete((guild_id, user_id)).await?;
+#+END_SRC
+
+Keys are checked against the declaration, so passing a string where the table wants a number, or
+leaving out the sort value, is a clear error rather than a confusing DynamoDB one.
+
+- =Query= :: =Query::new(partition)=, optionally with =.index(name)=, a sort key condition
+  (=.sort_eq=, =.sort_lt=, =.sort_le=, =.sort_gt=, =.sort_ge=, =.sort_between=,
+  =.sort_begins_with=), =.descending()= and =.limit(n)=. Pagination is handled for you.
+- =put_new= :: create only if no item with that key exists. Returns =false= if one did.
+- =put_if= :: write only if a condition holds, e.g. optimistic locking when several things may
+  update the same item. Returns =false= if the condition failed:
+  #+BEGIN_SRC rust
+  let saved = users.put_if(&user, Condition::new("#u = :read")
+      .name("#u", "updated_at")       // use #placeholders: many common words are reserved
+      .value(":read", read_updated_at)?).await?;
+  #+END_SRC
+- =scan= :: every item in the table. It reads (and pays for) the whole table, so it's fine for
+  small tables, but use a query or an index for anything large that runs often.
+- *Sparse indexes* :: an item without an index's key attributes (e.g. an =Option= field that's
+  =None=) is left out of that index. That's a cheap way to index "only open polls" or "only active
+  users".
+- *Expiry* :: with =.ttl("expires_at")=, items whose =expires_at= field (Unix seconds) has passed
+  are deleted by DynamoDB, usually within a day or two. Good for cooldowns and caches, but check
+  the time yourself if it has to be exact.
+- *Anything else* :: =table.client()=, =table.name()= and =table.key(key)= give raw DynamoDB
+  access for update expressions, transactions and batch operations.
+  =modules/checkin/src/store.rs= has examples.
+
+Store Discord IDs as =u64= (=Attr::number=). DynamoDB numbers hold them exactly.
+
+** Secrets
+API keys and other secrets live in SSM Parameter Store under =/ferris/modules/<module>/=, never
+in the repo. Read one with:
+
+#+BEGIN_SRC rust
+let api_key = ctx.secret("api-key").await?;   // /ferris/modules/<module>/api-key
+#+END_SRC
+
+You can set your module's secrets yourself (see [[#debugging-in-aws][Debugging in AWS]]):
+
+#+BEGIN_SRC sh
+aws ssm put-parameter --type SecureString --overwrite \
+  --name /ferris/modules/dice/api-key --value '…'
+#+END_SRC
+
+Values are cached per Lambda instance, so a changed secret can take a while to be picked up.
+If a secret is missing, the error message says which one and how to set it.
+
+** Periodic work
+=on_tick= runs every minute for every module, sharing one invocation with a two-minute budget.
+Keep it fast when there's nothing to do (one query, then return). Ticks can be late or, rarely,
+duplicated, so don't count them. Compare =now= against stored state, and claim each piece of work
+with a conditional write so it runs only once. =checkin='s =run_due_cycles= and
+=Store::claim_cycle= show the pattern. To run something at, say, 09:00 in each server's timezone,
+store that schedule and check whether it's due, rather than relying on the tick landing exactly
+on time.
+
+For anything long-running, have =on_tick= =ctx.enqueue= a job per unit of work instead of doing it
+inline.
+
+** Other context
+- =ctx.http()= :: serenity's Discord REST client, logged in as the bot, for sending messages,
+  creating threads, reading history, …
+- =ctx.is_owner(user_id)= :: whether someone is a bot owner (the =OwnerIds= deploy parameter), for
+  owner-only commands.
+- =options::is_admin(command)= :: whether the user has Administrator in this server.
+
+* Testing locally
+- Put pure logic in plain functions and unit-test them. =cargo test -p ferris-dice= runs only yours.
+  Most of the =checkin= module's tests are like this (=streaks.rs=, =daily.rs=).
+- To try commands in Discord without waiting for global registration, register them to a test
+  server instantly: =cargo run --bin register-commands -- --guild <server id>=. This needs the bot
+  token in =.env=.
+
+* Debugging in AWS
+Once your module is installed, ask for access to it. You'll get an AWS invite email and be
+added to the =ferris-<module>= group. Sign in with the CLI:
+
+#+BEGIN_SRC sh
+aws configure sso          # pick the ferris account and the ferris-<module> role
+aws sso login --profile ferris-dice
+export AWS_PROFILE=ferris-dice
+#+END_SRC
+
+You can also use the console through the AWS access portal link in the invite. You can reach:
+
+- *Your module's tables* (=ferris-<module>.*=): read and write, including scans and PartiQL. In
+  the console: *DynamoDB → Explore items*. From the CLI:
+  #+BEGIN_SRC sh
+  aws dynamodb query --table-name ferris-dice.scores \
+    --key-condition-expression 'guild_id = :g' \
+    --expression-attribute-values '{":g": {"N": "123456789"}}'
+  #+END_SRC
+- *Your module's secrets* under =/ferris/modules/<module>/= (see [[#secrets][Secrets]]).
+- *The bot's logs*. These are shared by all modules. Lines logged by your handlers carry
+  =span.module=, so in *CloudWatch → Logs Insights*, on =/aws/lambda/ferris-interactions= and
+  =/aws/lambda/ferris-worker=:
+  #+BEGIN_SRC
+  fields @timestamp, level, fields.message
+  | filter span.module = "dice"
+  | sort @timestamp desc
+  #+END_SRC
+  Errors the core logs on your module's behalf (a failed handler, a panic) have
+  =fields.module = "dice"= too.
+
+You can't deploy or change infrastructure. Changes reach the bot by being merged to =main=.
+
+* Guidelines
+- *Command names are global*: across all modules there's one =/stats=. Pick specific names
+  (=/dice-stats=), or group commands under one name with subcommands (=/dice roll=, =/dice stats=).
+- *Permissions*: the bot's Discord permissions are shared. If your module needs a new one (e.g.
+  Manage Roles), say so in the PR so the bot can be re-invited with it.
+- *Secrets*: never commit them. Use =ctx.secret=, and mention in the PR which ones need setting.
+- *Cost*: the bot is meant to cost ~$0. A few DynamoDB reads per tick is fine. Avoid scanning large
+  amounts of data every minute.
+- *Data*: store and log only what your module needs. Everything stored is visible to your
+  module's contributors, and the logs are visible to *all* contributors. In particular:
+  - Don't store or log message content beyond what the feature needs. Store IDs, not copies of
+    people's messages.
+  - Don't log secrets, tokens, or anything users would consider private.
+  - Use expiry (=.ttl=) for data that's only needed for a while.
+  - Say in your module's docs what it stores, so server members can find out.
+- *Trust*: modules run with the bot's token and can reach the whole table, so reviewers read new
+  modules carefully. Keep your module to its own tables and its own commands.

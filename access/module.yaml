@@ -1,0 +1,143 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >-
+  Contributor access to one ferris module: an Identity Center group and a permission set,
+  assigned to the group on the ferris account. Deploy in the Organization's management account
+  with access/grant.sh; see README.org.
+
+Parameters:
+  ModuleName:
+    Type: String
+    Description: The module's name() (its tables are ferris-<module>.*)
+    AllowedPattern: ^[a-z0-9_-]{1,24}$
+  InstanceArn:
+    Type: String
+    Description: Identity Center instance ARN (aws sso-admin list-instances)
+    AllowedPattern: ^arn:aws[a-z-]*:sso:::instance/ssoins-[0-9a-f]+$
+  IdentityStoreId:
+    Type: String
+    Description: Identity Center identity store ID (aws sso-admin list-instances)
+    AllowedPattern: ^d-[0-9a-f]+$
+  FerrisAccountId:
+    Type: String
+    Description: ID of the AWS account the ferris stack runs in
+    AllowedPattern: ^\d{12}$
+  FerrisRegion:
+    Type: String
+    Default: us-east-2
+  FerrisStackName:
+    Type: String
+    Default: ferris
+
+Resources:
+  # Add contributors to this group in the Identity Center console
+  ContributorsGroup:
+    Type: AWS::IdentityStore::Group
+    Properties:
+      IdentityStoreId: !Ref IdentityStoreId
+      DisplayName: !Sub ferris-${ModuleName}
+      Description: !Sub Contributors to the ferris ${ModuleName} module
+
+  PermissionSet:
+    Type: AWS::SSO::PermissionSet
+    Properties:
+      InstanceArn: !Ref InstanceArn
+      Name: !Sub ferris-${ModuleName}
+      Description: !Sub Debug and configure the ferris ${ModuleName} module
+      SessionDuration: PT8H
+      InlinePolicy:
+        Version: '2012-10-17'
+        Statement:
+          # The module's tables (ferris-<module>.*) and their indexes. Module names can't
+          # contain '.', so this can't match another module's tables.
+          - Sid: ModuleTables
+            Effect: Allow
+            Action:
+              - dynamodb:GetItem
+              - dynamodb:BatchGetItem
+              - dynamodb:Query
+              - dynamodb:Scan
+              - dynamodb:PutItem
+              - dynamodb:UpdateItem
+              - dynamodb:DeleteItem
+              - dynamodb:BatchWriteItem
+              - dynamodb:ConditionCheckItem
+              - dynamodb:PartiQLSelect
+              - dynamodb:PartiQLInsert
+              - dynamodb:PartiQLUpdate
+              - dynamodb:PartiQLDelete
+              - dynamodb:DescribeTable
+              - dynamodb:DescribeTimeToLive
+              - dynamodb:DescribeContinuousBackups
+              - dynamodb:ListTagsOfResource
+            Resource:
+              - !Sub arn:aws:dynamodb:${FerrisRegion}:${FerrisAccountId}:table/${FerrisStackName}-${ModuleName}.*
+              - !Sub arn:aws:dynamodb:${FerrisRegion}:${FerrisAccountId}:table/${FerrisStackName}-${ModuleName}.*/index/*
+          - Sid: ListTables
+            Effect: Allow
+            Action: dynamodb:ListTables
+            Resource: '*'
+
+          # The module's secrets, read by Ctx::secret. SecureStrings use the account's default
+          # aws/ssm key, which IAM principals in the account may use through SSM.
+          - Sid: ModuleSecrets
+            Effect: Allow
+            Action:
+              - ssm:GetParameter
+              - ssm:GetParameters
+              - ssm:GetParametersByPath
+              - ssm:GetParameterHistory
+              - ssm:PutParameter
+              - ssm:DeleteParameter
+              - ssm:DeleteParameters
+              - ssm:AddTagsToResource
+              - ssm:ListTagsForResource
+            Resource:
+              - !Sub arn:aws:ssm:${FerrisRegion}:${FerrisAccountId}:parameter/ferris/modules/${ModuleName}
+              - !Sub arn:aws:ssm:${FerrisRegion}:${FerrisAccountId}:parameter/ferris/modules/${ModuleName}/*
+          - Sid: ListParameterNames
+            Effect: Allow
+            Action: ssm:DescribeParameters
+            Resource: '*'
+
+          # The bot's logs are shared by all modules. Lines from a module's handlers carry
+          # span.module, so filter on that in Logs Insights.
+          - Sid: ReadLogs
+            Effect: Allow
+            Action:
+              - logs:FilterLogEvents
+              - logs:GetLogEvents
+              - logs:DescribeLogStreams
+              - logs:StartQuery
+              - logs:StartLiveTail
+              - logs:GetLogGroupFields
+            Resource:
+              - !Sub arn:aws:logs:${FerrisRegion}:${FerrisAccountId}:log-group:/aws/lambda/${FerrisStackName}-*
+              - !Sub arn:aws:logs:${FerrisRegion}:${FerrisAccountId}:log-group:/aws/lambda/${FerrisStackName}-*:*
+          - Sid: LogsConsole
+            Effect: Allow
+            Action:
+              - logs:DescribeLogGroups
+              - logs:DescribeQueries
+              - logs:GetQueryResults
+              - logs:StopQuery
+              - logs:StopLiveTail
+              - logs:DescribeQueryDefinitions
+            Resource: '*'
+
+  Assignment:
+    Type: AWS::SSO::Assignment
+    Properties:
+      InstanceArn: !Ref InstanceArn
+      PermissionSetArn: !GetAtt PermissionSet.PermissionSetArn
+      PrincipalType: GROUP
+      PrincipalId: !GetAtt ContributorsGroup.GroupId
+      TargetType: AWS_ACCOUNT
+      TargetId: !Ref FerrisAccountId
+
+Outputs:
+  GroupName:
+    Description: Add the module's contributors to this Identity Center group
+    Value: !Sub ferris-${ModuleName}
+  PermissionSetName:
+    Description: What contributors pick when signing in to the ferris account
+    Value: !Sub ferris-${ModuleName}

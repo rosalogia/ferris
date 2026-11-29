@@ -1,0 +1,22 @@
+# Rust
+/target/
+
+# IDE
+.vscode/
+.idea/
+
+# Environment
+.env
+# Project-local AWS CLI profiles (account IDs, SSO URL)
+.aws/
+
+# OS
+.DS_Store
+
+# Nix
+result
+result-*
+.direnv
+
+# SAM
+.aws-sam/

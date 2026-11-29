@@ -1,0 +1,278 @@
+#+TITLE: ferris
+
+A Discord bot made of modules. Members contribute features as Rust crates under =modules/=, and
+they all run as one bot on AWS Lambda and DynamoDB, which costs nothing while idle.
+
+To add a feature, see [[file:docs/writing-a-module.org][Writing a module]].
+
+* Modules
+
+| Module    | What it does                                             | Commands                                                                                                      |
+|-----------+----------------------------------------------------------+---------------------------------------------------------------------------------------------------------------|
+| =ping=    | Health check; the example to copy for new modules        | =/ping=                                                                                                       |
+| =checkin= | Daily check-in posts with goals and streaks ([[file:modules/checkin/USAGE.org][usage]]) | =/register-goal= =/edit-goal= =/deregister= =/stats= =/thread-checkins= =/set-checkin-channel= =/set-checkin-time= =/trigger-checkin= |
+
+* Architecture
+
+#+BEGIN_SRC
+                     Discord
+                        │ HTTPS (signed interactions)
+                        ▼
+  ┌─────────────────────────────────┐   async invoke    ┌────────────────────────────┐
+  │ interactions  (Lambda + URL)    │ ────────────────▶ │ worker  (Lambda)           │
+  │ verify → route → module handler │   (deferred jobs) │ on_tick / on_job           │
+  └───────────────┬─────────────────┘                   └──────▲──────────┬──────────┘
+                  │                       EventBridge, every minute ┘     │
+                  ▼                                                       ▼
+            ┌───────────────────────────────────────────────────────────────┐
+            │ DynamoDB: each module's own tables, ferris-<module>.<table>   │
+            └───────────────────────────────────────────────────────────────┘
+#+END_SRC
+
+- *interactions*: Discord's Interactions Endpoint. It verifies each request's signature and routes
+  it to a module: slash commands by command name, buttons and modals by their custom ID prefix
+  (="<module>:…"=). There's no gateway connection, so nothing runs between interactions.
+- *worker*: runs every module's =on_tick= once a minute, and runs jobs that modules queue for
+  work that won't fit in Discord's 3-second response window.
+- *DynamoDB*: each module declares its own tables in Rust (=Module::tables=), with whatever keys,
+  indexes and TTL it needs. =cargo run --bin gen-template= writes them into =template.yaml=, and
+  CI fails if the template is stale. They're on-demand, so they cost nothing while idle.
+- *SSM Parameter Store*: holds the bot token (=/ferris/discord-token=) and each module's secrets
+  (=/ferris/modules/<module>/…=) as SecureStrings.
+- *A dedicated AWS account*, separate from anything else you run. Contributors sign in through IAM
+  Identity Center with a permission set per module (see [[#contributor-access][Contributor access]]).
+
+Adding a module needs no hand-written infrastructure. Its tables are generated, and the
+functions' and contributors' permissions cover =ferris-<module>.*= by name. Expected cost is ~$0/month within AWS's
+always-free limits: about 43k ticks a month plus interactions, against 1M free Lambda requests.
+
+** Layout
+#+BEGIN_SRC
+template.yaml            # SAM: table, two functions, schedule
+access/                  # per-module contributor access (Identity Center)
+Makefile                 # Lambda build targets used by `sam build`
+crates/
+├── core/                # ferris-core: what modules build on
+│   └── src/
+│       ├── module.rs    # the Module trait
+│       ├── context.rs   # Ctx (store, http, jobs, custom IDs), Job, Followup
+│       ├── schema.rs    # table declarations → CloudFormation
+│       ├── store.rs     # typed table access (get/put/query)
+│       ├── registry.rs  # module registry, interaction routing, ticks and jobs
+│       ├── options.rs   # slash command option helpers
+│       └── respond.rs   # response shorthands
+└── bot/                 # ferris-bot: the deployed binary
+    └── src/
+        ├── lib.rs       # ← the list of installed modules
+        └── bin/         # interactions, worker, register-commands, gen-template
+modules/
+├── ping/                # minimal example
+└── checkin/             # daily check-ins (+ migrate-from-daily-checkin tool)
+docs/writing-a-module.org
+#+END_SRC
+
+* Deployment
+
+** AWS accounts
+ferris runs in its own AWS account (=Ferris=), a member of an AWS Organization. The
+Organization's management account holds IAM Identity Center and the contributor permission
+sets. Nothing in it is shared with contributors, and they can only reach the ferris account.
+
+*Region*: the Organization's region-restriction SCP blocks regular services (Lambda,
+DynamoDB, CloudFormation, SSM, …) everywhere except =us-east-2=, so the bot runs there. Only
+Identity Center and billing live in =us-east-1=.
+
+*Credentials* are scoped to this directory: the dev shell sets =AWS_CONFIG_FILE= to
+=./.aws/config= (gitignored) and defaults =AWS_PROFILE= to =ferris-admin=. Sign in with:
+#+BEGIN_SRC sh
+aws login --profile ferris-admin   # the Ferris account: deploying, debugging
+aws login --profile management     # the management account: contributor access
+#+END_SRC
+Pick the matching account in the browser. Each profile records which account it signed in to.
+
+The AWS CLI reads these sessions, but the SAM CLI's bundled SDK can't yet. Hand SAM exported
+short-lived credentials instead, for example:
+#+BEGIN_SRC sh
+eval "$(aws configure export-credentials --format env)"; unset AWS_PROFILE
+sam deploy
+#+END_SRC
+
+*Security*: the Organization manages root access centrally (=RootCredentialsManagement=,
+=RootSessions=), so member accounts have no root password. In Identity Center (*Settings →
+Authentication*), require MFA at every sign-in, and let users register a device the first time
+they sign in.
+
+Everything below runs against the ferris account (the default =ferris-admin= profile) unless it
+says otherwise.
+
+** First-time setup
+All tools come from the dev shell (=nix develop=, or =direnv allow=).
+
+1. Create a Discord application for ferris in the [[https://discord.com/developers/applications][Developer Portal]]. Under *Bot*, reset and
+   copy the token.
+2. Store the token, and the email address for alerts, in SSM:
+   #+BEGIN_SRC sh
+   aws ssm put-parameter --name /ferris/discord-token --type SecureString --value "$DISCORD_TOKEN"
+   aws ssm put-parameter --name /ferris/alert-email --type String --value you@example.com
+   #+END_SRC
+3. In =samconfig.toml=, set =DiscordPublicKey= to the application's public key (General
+   Information page) and =OwnerIds= to the bot owners' Discord user IDs. Then build and deploy:
+   #+BEGIN_SRC sh
+   sam build && sam deploy
+   #+END_SRC
+   AWS then emails a subscription confirmation to the alert address. Confirm it, or no alerts
+   arrive (see [[#spending-and-alerts][Spending and alerts]]).
+4. Copy the =InteractionsEndpointUrl= stack output into the application's *Interactions Endpoint
+   URL* and save. Discord sends a signed ping to verify it.
+5. Register slash commands. This reads =DISCORD_TOKEN= from =.env=; see =.env.example=.
+   #+BEGIN_SRC sh
+   cargo run --bin register-commands
+   #+END_SRC
+6. Invite the bot. Under *OAuth2 → URL Generator*, pick the scopes =bot= and
+   =applications.commands=, and the permissions View Channels, Send Messages, Send Messages in
+   Threads, Create Public Threads, Read Message History and Mention Everyone. Add Manage Messages
+   if you're migrating from daily-checkin (see below).
+
+** Updating
+Pushing to =main= tests, deploys and re-registers commands automatically (see below). By hand:
+=sam build && sam deploy=, then =cargo run --bin register-commands=.
+
+** CI/CD
+GitHub Actions (=.github/workflows/ci.yml=) runs tests and clippy, lints the template, and builds
+the Lambda binaries on every pull request and push. On pushes to =main=, once that passes, it
+deploys the stack and re-registers slash commands. Deploys never run concurrently.
+
+The workflow authenticates to AWS with GitHub's OIDC tokens, so no AWS keys are stored in GitHub.
+=ci/github-deploy.yaml= creates the roles and is deployed once by hand:
+#+BEGIN_SRC sh
+aws cloudformation deploy --stack-name ferris-github-deploy \
+  --template-file ci/github-deploy.yaml --capabilities CAPABILITY_NAMED_IAM \
+  --parameter-overrides GitHubRepo=<owner>/ferris
+#+END_SRC
+- =ferris-github-deploy=: assumable only by workflows on =main= of the repo. It can only run
+  CloudFormation on this stack, upload build artifacts, and read the bot token.
+- =ferris-cfn-execution=: used by CloudFormation to manage the stack's resources, limited to
+  =ferris-*= resources.
+
+It also creates the account's GitHub OIDC identity provider. An account can have only one, so
+pass =CreateOidcProvider=false= if something else in the account already made it.
+
+Store the two output role ARNs as the repository variables =AWS_DEPLOY_ROLE_ARN= and
+=CFN_EXECUTION_ROLE_ARN=. Pull requests from forks run tests but can't deploy.
+
+The deploy job compiles everything before it loads AWS credentials, so code that runs at build
+time (build scripts, proc macros, including any from a new dependency) never sees them. Only the
+SAM CLI, CloudFormation and the already-built =register-commands= run with credentials.
+
+** Repository protection
+A merge to =main= deploys, and deployed code runs with the bot token, so =main= must only change
+through reviewed pull requests. In the repository's *Settings → Rules → Rulesets*, add a branch
+ruleset targeting the default branch with:
+- *Require a pull request before merging*, with 1 approval, *Require review from Code Owners*,
+  *Dismiss stale approvals when new commits are pushed* and *Require approval of the most recent
+  reviewable push*
+- *Require status checks to pass*: =ci=
+- *Block force pushes* and *Restrict deletions*
+
+=.github/CODEOWNERS= decides whose approval counts. Everything shared, including =Cargo.lock= (so
+every new dependency) and installing a new module, needs the maintainer. A module's author can
+be made owner of =modules/<name>/=, so they can approve changes to their own module. Leave a
+module unowned if you'd rather review all of its changes yourself.
+
+** Spending and alerts
+The ferris account has a monthly budget, =$2.50= by default (=MonthlyBudgetUsd=). Normal use is
+about $0, since everything fits in AWS's always-free limits. Alerts go to the address in
+=/ferris/alert-email=:
+
+| When                                                         | What happens                                    |
+|--------------------------------------------------------------+-------------------------------------------------|
+| Actual spend passes 80% ($2.00)                              | Email                                           |
+| The month's forecast passes the budget                       | Email                                           |
+| Actual spend passes the budget                               | *Circuit breaker*: the bot is paused, and email |
+| Modules log 5+ errors in an hour                             | Email                                           |
+| The interactions function fails (all commands are failing)   | Email                                           |
+| The worker fails 3+ times in an hour (jobs, ticks, timeouts) | Email                                           |
+
+The circuit breaker sets both bot functions' concurrency to 0. Discord interactions and ticks
+then fail and nothing runs, but no data is touched. The email lists the commands to resume.
+Find the cause in *Cost Explorer* first.
+
+AWS has no hard spending cap. Billing data arrives several hours late, sometimes about a day, so
+the breaker trips somewhat after the budget is actually crossed. It also fires at most once a
+month: if you resume in the same month, it won't trip again until next month.
+
+** Contributor access
+** Contributor access
+Each module has an Identity Center group and a permission set, both named =ferris-<module>=.
+Members of the group can sign in to the ferris account with that permission set, which allows:
+
+- *DynamoDB*: full read and write on the module's own tables (=ferris-<module>.*=) and their
+  indexes, including scans. Module names can't contain =.=, so the pattern can't match another
+  module's tables.
+- *SSM*: reading and writing the module's secrets under =/ferris/modules/<module>/=, which the
+  module reads with =ctx.secret(name)=. The bot token and other modules' secrets are off limits.
+- *Logs*: reading the bot's logs. These are shared by all modules, so each line from a module's
+  handlers is tagged with =span.module= for filtering.
+
+Contributors can't deploy, change infrastructure, or invoke the functions. Code reaches
+production only by being merged to =main=.
+
+To give access for a module (once per module, and again after changing =access/module.yaml=),
+run with management account credentials:
+#+BEGIN_SRC sh
+FERRIS_ACCOUNT_ID=<ferris account id> AWS_PROFILE=management access/grant.sh checkin
+#+END_SRC
+Then, in the Identity Center console, create users for the contributors (they get an invite email)
+and add them to the =ferris-checkin= group. One person can be in several modules' groups.
+
+Contributors then sign in with =aws configure sso= / =aws sso login=, or through the AWS access
+portal for the console. They pick the =ferris-<module>= role. Their sessions last 8 hours.
+
+The runtime has no per-module boundary: all modules run in the same two Lambdas, with one role
+that can reach every module's tables and secrets. IAM can't separate code inside one process,
+so code review is what keeps a module to its own data.
+
+** Migrating from daily-checkin
+ferris is a separate Discord application, so existing check-in data is copied over and the old bot
+is retired. Streaks, goals and server settings carry over. Members just see a different bot post
+the daily check-in.
+
+Do this 30–60 minutes before the server's daily post time. Not in the 15 minutes after it: the
+check-in cycle could run twice.
+
+1. Complete the first-time setup above, including inviting ferris. Don't run
+   =/set-checkin-channel= in ferris; the migration copies it.
+2. Stop the old bot. This can be undone, and it leaves its tables untouched:
+   Run this against the old account:
+   #+BEGIN_SRC sh
+   for f in $(aws cloudformation describe-stack-resources --stack-name daily-checkin \
+       --query "StackResources[?ResourceType=='AWS::Lambda::Function'].PhysicalResourceId" --output text); do
+     aws lambda put-function-concurrency --function-name "$f" --reserved-concurrent-executions 0
+   done
+   #+END_SRC
+3. Copy the data from the old account to the ferris account. =--source-profile= is a CLI
+   profile for the old account, and the old table names are the =GuildsTableName= and
+   =UsersTableName= outputs of its =daily-checkin= stack. The =checkin= module's tables have the
+   same schema, so items are copied unchanged into =ferris-checkin.guilds= and
+   =ferris-checkin.users=. Check with =--dry-run= first:
+   #+BEGIN_SRC sh
+   export AWS_PROFILE=ferris-admin
+   cargo run --bin migrate-from-daily-checkin -- --source-profile <old account profile> \
+     --from-guilds <GuildsTableName> --from-users <UsersTableName> --dry-run
+   cargo run --bin migrate-from-daily-checkin -- --source-profile <old account profile> \
+     --from-guilds <GuildsTableName> --from-users <UsersTableName>
+   #+END_SRC
+4. Kick the old bot from the server so its slash commands disappear. Until ferris's first post,
+   members check in by replying in the current thread (the old post's button no longer works).
+   ferris credits those replies when it posts.
+5. At the next post time, check that ferris posted and that =/stats= shows the right streaks.
+   ferris can't delete the old bot's last post unless it has Manage Messages. If it doesn't,
+   delete that post by hand.
+
+*Rolling back:* kick ferris, then restore the old functions with
+=aws lambda delete-function-concurrency --function-name <name>= and re-invite the old bot. Its
+tables were never modified.
+
+*Cleaning up* once ferris is working, in the old account: =sam delete --stack-name
+daily-checkin= removes the old functions. Its tables stay (they're retained, with deletion
+protection) until you delete them by hand. =daily-checkin-github-deploy= can go too.

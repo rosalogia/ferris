@@ -1,0 +1,434 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: ferris, a modular Discord bot
+
+Parameters:
+  DiscordPublicKey:
+    Type: String
+    Description: Public key from the Discord application's General Information page
+    AllowedPattern: ^[0-9a-f]{64}$
+  DiscordTokenParameter:
+    Type: String
+    Default: /ferris/discord-token
+    Description: Name of the SSM SecureString parameter holding the bot token
+    AllowedPattern: ^/.*
+  OwnerIds:
+    Type: String
+    Default: ''
+    Description: Comma-separated Discord user IDs of the bot owners (for owner-only commands)
+  AlertEmail:
+    # Read from SSM at deploy time, so the address isn't in the repo
+    Type: AWS::SSM::Parameter::Value<String>
+    Default: /ferris/alert-email
+    Description: SSM parameter holding the email address for budget and error alerts
+  MonthlyBudgetUsd:
+    Type: Number
+    Default: 2.5
+    Description: >-
+      Monthly spend at which the circuit breaker pauses the bot. Warnings go out at 80% and when
+      the month's forecast passes it.
+
+Globals:
+  Function:
+    Runtime: provided.al2023
+    Handler: bootstrap
+    Architectures: [arm64]
+    MemorySize: 128
+    Environment:
+      Variables:
+        FERRIS_TABLE_PREFIX: !Sub ${AWS::StackName}-
+        DISCORD_TOKEN_PARAMETER: !Ref DiscordTokenParameter
+        OWNER_IDS: !Ref OwnerIds
+        RUST_LOG: info
+
+Resources:
+  # Every module's tables, named ferris-<module>.<table>. Generated from the modules'
+  # tables() by `cargo run --bin gen-template`; don't edit by hand. Tables are retained when
+  # removed from here, and their primary keys can't change once deployed.
+  # BEGIN MODULE TABLES
+  CheckinGuildsTable:
+    Type: AWS::DynamoDB::Table
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      TableName: !Sub ${AWS::StackName}-checkin.guilds
+      BillingMode: PAY_PER_REQUEST
+      DeletionProtectionEnabled: true
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
+      AttributeDefinitions:
+        - AttributeName: guild_id
+          AttributeType: N
+      KeySchema:
+        - AttributeName: guild_id
+          KeyType: HASH
+      Tags:
+        - Key: ferris:module
+          Value: checkin
+
+  CheckinUsersTable:
+    Type: AWS::DynamoDB::Table
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      TableName: !Sub ${AWS::StackName}-checkin.users
+      BillingMode: PAY_PER_REQUEST
+      DeletionProtectionEnabled: true
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
+      AttributeDefinitions:
+        - AttributeName: guild_id
+          AttributeType: N
+        - AttributeName: user_id
+          AttributeType: N
+      KeySchema:
+        - AttributeName: guild_id
+          KeyType: HASH
+        - AttributeName: user_id
+          KeyType: RANGE
+      Tags:
+        - Key: ferris:module
+          Value: checkin
+
+  # END MODULE TABLES
+
+  # Discord Interactions Endpoint: slash commands, buttons and modals
+  InteractionsFunction:
+    Type: AWS::Serverless::Function
+    Metadata:
+      BuildMethod: makefile
+    Properties:
+      CodeUri: .
+      Timeout: 10
+      LoggingConfig:
+        LogGroup: !Ref InteractionsLogGroup
+        # JSON lines carry each module handler's `module` span, for filtering by module
+        LogFormat: JSON
+      Environment:
+        Variables:
+          DISCORD_PUBLIC_KEY: !Ref DiscordPublicKey
+          WORKER_FUNCTION_NAME: !Ref WorkerFunction
+      Policies:
+        - LambdaInvokePolicy:
+            FunctionName: !Ref WorkerFunction
+        - Statement:
+            # Every module's tables and their indexes
+            - Effect: Allow
+              Action:
+                - dynamodb:GetItem
+                - dynamodb:BatchGetItem
+                - dynamodb:Query
+                - dynamodb:Scan
+                - dynamodb:PutItem
+                - dynamodb:UpdateItem
+                - dynamodb:DeleteItem
+                - dynamodb:BatchWriteItem
+                - dynamodb:ConditionCheckItem
+                - dynamodb:DescribeTable
+              Resource:
+                - !Sub arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/${AWS::StackName}-*
+                - !Sub arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/${AWS::StackName}-*/index/*
+            - Effect: Allow
+              Action: ssm:GetParameter
+              Resource:
+                - !Sub arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter${DiscordTokenParameter}
+                # Module secrets (Ctx::secret)
+                - !Sub arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/ferris/modules/*
+      FunctionUrlConfig:
+        AuthType: NONE
+
+  InteractionsLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub /aws/lambda/${AWS::StackName}-interactions
+      RetentionInDays: 14
+
+  # Module ticks (every minute) and background jobs
+  WorkerFunction:
+    Type: AWS::Serverless::Function
+    Metadata:
+      BuildMethod: makefile
+    Properties:
+      # Named so the policy below can refer to it without a circular reference
+      FunctionName: !Sub ${AWS::StackName}-worker
+      CodeUri: .
+      Timeout: 120
+      LoggingConfig:
+        LogGroup: !Ref WorkerLogGroup
+        # JSON lines carry each module handler's `module` span, for filtering by module
+        LogFormat: JSON
+      Policies:
+        - Statement:
+            # Every module's tables and their indexes
+            - Effect: Allow
+              Action:
+                - dynamodb:GetItem
+                - dynamodb:BatchGetItem
+                - dynamodb:Query
+                - dynamodb:Scan
+                - dynamodb:PutItem
+                - dynamodb:UpdateItem
+                - dynamodb:DeleteItem
+                - dynamodb:BatchWriteItem
+                - dynamodb:ConditionCheckItem
+                - dynamodb:DescribeTable
+              Resource:
+                - !Sub arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/${AWS::StackName}-*
+                - !Sub arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/${AWS::StackName}-*/index/*
+            - Effect: Allow
+              Action: ssm:GetParameter
+              Resource:
+                - !Sub arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter${DiscordTokenParameter}
+                # Module secrets (Ctx::secret)
+                - !Sub arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/ferris/modules/*
+            # Jobs can queue further jobs
+            - Effect: Allow
+              Action: lambda:InvokeFunction
+              Resource: !Sub arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:${AWS::StackName}-worker
+      # Don't retry failures: a retry after a partial success could e.g. post twice
+      EventInvokeConfig:
+        MaximumRetryAttempts: 0
+      Events:
+        EveryMinute:
+          Type: ScheduleV2
+          Properties:
+            ScheduleExpression: rate(1 minute)
+            Input: '{"kind":"tick"}'
+            RetryPolicy:
+              MaximumRetryAttempts: 0
+
+  WorkerLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub /aws/lambda/${AWS::StackName}-worker
+      RetentionInDays: 14
+
+  # ---- Alerts ----
+
+  # Budget warnings, error alarms and circuit breaker notices. Email subscriptions must be
+  # confirmed from the email AWS sends after the first deploy.
+  AlertsTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: !Sub ${AWS::StackName}-alerts
+      Subscription:
+        - Protocol: email
+          Endpoint: !Ref AlertEmail
+
+  # Triggers the circuit breaker when the budget is exceeded
+  BreakerTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: !Sub ${AWS::StackName}-breaker
+
+  # SNS requires one topic per policy statement
+  AlertsTopicPolicy:
+    Type: AWS::SNS::TopicPolicy
+    Properties:
+      Topics: [!Ref AlertsTopic]
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: [budgets.amazonaws.com, cloudwatch.amazonaws.com]
+            Action: sns:Publish
+            Resource: !Ref AlertsTopic
+            Condition:
+              StringEquals:
+                aws:SourceAccount: !Ref AWS::AccountId
+
+  BreakerTopicPolicy:
+    Type: AWS::SNS::TopicPolicy
+    Properties:
+      Topics: [!Ref BreakerTopic]
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: budgets.amazonaws.com
+            Action: sns:Publish
+            Resource: !Ref BreakerTopic
+            Condition:
+              StringEquals:
+                aws:SourceAccount: !Ref AWS::AccountId
+
+  # Covers the whole account, which only runs ferris. AWS reports costs with a delay of
+  # several hours, so this is a fuse rather than a hard cap.
+  MonthlyBudget:
+    Type: AWS::Budgets::Budget
+    Properties:
+      Budget:
+        BudgetName: !Sub ${AWS::StackName}-monthly
+        BudgetType: COST
+        TimeUnit: MONTHLY
+        BudgetLimit:
+          Amount: !Ref MonthlyBudgetUsd
+          Unit: USD
+      NotificationsWithSubscribers:
+        - Notification:
+            NotificationType: ACTUAL
+            ComparisonOperator: GREATER_THAN
+            Threshold: 80
+            ThresholdType: PERCENTAGE
+          Subscribers:
+            - SubscriptionType: SNS
+              Address: !Ref AlertsTopic
+        - Notification:
+            NotificationType: FORECASTED
+            ComparisonOperator: GREATER_THAN
+            Threshold: 100
+            ThresholdType: PERCENTAGE
+          Subscribers:
+            - SubscriptionType: SNS
+              Address: !Ref AlertsTopic
+        - Notification:
+            NotificationType: ACTUAL
+            ComparisonOperator: GREATER_THAN
+            Threshold: 100
+            ThresholdType: PERCENTAGE
+          Subscribers:
+            - SubscriptionType: SNS
+              Address: !Ref BreakerTopic
+
+  # Pauses the bot by setting both functions' reserved concurrency to 0 (every invocation is
+  # then throttled), and emails how to resume. Data is untouched.
+  BreakerFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub ${AWS::StackName}-breaker
+      Runtime: python3.13
+      Handler: index.handler
+      Timeout: 30
+      LoggingConfig:
+        LogGroup: !Ref BreakerLogGroup
+      Environment:
+        Variables:
+          PAUSE_FUNCTIONS: !Sub ${InteractionsFunction},${WorkerFunction}
+          ALERTS_TOPIC: !Ref AlertsTopic
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action: lambda:PutFunctionConcurrency
+              Resource:
+                - !GetAtt InteractionsFunction.Arn
+                - !GetAtt WorkerFunction.Arn
+            - Effect: Allow
+              Action: sns:Publish
+              Resource: !Ref AlertsTopic
+      Events:
+        BudgetExceeded:
+          Type: SNS
+          Properties:
+            Topic: !Ref BreakerTopic
+      InlineCode: |
+        import os
+        import boto3
+
+        def handler(event, context):
+            functions = os.environ["PAUSE_FUNCTIONS"].split(",")
+            lam = boto3.client("lambda")
+            for name in functions:
+                lam.put_function_concurrency(FunctionName=name, ReservedConcurrentExecutions=0)
+            resume = "\n".join(f"  aws lambda delete-function-concurrency --function-name {n}" for n in functions)
+            boto3.client("sns").publish(
+                TopicArn=os.environ["ALERTS_TOPIC"],
+                Subject="ferris paused: monthly budget exceeded",
+                Message=(
+                    "The ferris AWS account went over its monthly budget, so the bot has been paused "
+                    "(its functions' concurrency is set to 0). No data was changed.\n\n"
+                    "Find what's costing money in Cost Explorer before resuming. To resume:\n" + resume
+                ),
+            )
+
+  BreakerLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub /aws/lambda/${AWS::StackName}-breaker
+      RetentionInDays: 14
+
+  # Lines logged at ERROR by any module or the core (handler failures, panics, failed ticks)
+  InteractionsErrorLogs:
+    Type: AWS::Logs::MetricFilter
+    Properties:
+      LogGroupName: !Ref InteractionsLogGroup
+      FilterPattern: '{ $.level = "ERROR" }'
+      MetricTransformations:
+        - MetricNamespace: Ferris
+          MetricName: ErrorLogs
+          MetricValue: '1'
+
+  WorkerErrorLogs:
+    Type: AWS::Logs::MetricFilter
+    Properties:
+      LogGroupName: !Ref WorkerLogGroup
+      FilterPattern: '{ $.level = "ERROR" }'
+      MetricTransformations:
+        - MetricNamespace: Ferris
+          MetricName: ErrorLogs
+          MetricValue: '1'
+
+  ErrorLogsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub ${AWS::StackName}-error-logs
+      AlarmDescription: >-
+        Modules logged 5+ errors in an hour. In Logs Insights, filter level = "ERROR" and
+        group by span.module or fields.module to see which.
+      Namespace: Ferris
+      MetricName: ErrorLogs
+      Statistic: Sum
+      Period: 3600
+      EvaluationPeriods: 1
+      Threshold: 5
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlertsTopic]
+
+  # The interactions function itself failing (bad config, crash, timeout) means every command
+  # is failing; module errors are handled inside it and don't count here
+  InteractionsFailingAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub ${AWS::StackName}-interactions-failing
+      AlarmDescription: The interactions function is failing, so commands aren't being answered
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref InteractionsFunction
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlertsTopic]
+
+  # Failed jobs, timeouts and crashes in the worker
+  WorkerFailingAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub ${AWS::StackName}-worker-failing
+      AlarmDescription: The worker failed 3+ times in an hour (failed jobs, timeouts or crashes)
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref WorkerFunction
+      Statistic: Sum
+      Period: 3600
+      EvaluationPeriods: 1
+      Threshold: 3
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlertsTopic]
+
+Outputs:
+  InteractionsEndpointUrl:
+    Description: Paste into the Discord application's Interactions Endpoint URL
+    Value: !GetAtt InteractionsFunctionUrl.FunctionUrl
+  TablePrefix:
+    Description: Module tables are named <prefix><module>.<table>
+    Value: !Sub ${AWS::StackName}-

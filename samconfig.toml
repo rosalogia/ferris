@@ -1,0 +1,17 @@
+version = 0.1
+
+[default.global.parameters]
+stack_name = "ferris"
+region = "us-east-2"
+
+[default.build.parameters]
+# Build in the project directory so cargo reuses target/ between builds
+build_in_source = true
+
+[default.deploy.parameters]
+capabilities = "CAPABILITY_IAM"
+# DiscordPublicKey: the ferris Discord application's public key (not secret)
+# OwnerIds: comma-separated Discord user IDs allowed to run owner-only commands
+parameter_overrides = "DiscordPublicKey=4b2dc282e241c7600d4607208cb1fb32c38dc499bca0ce4dea0cfb197a89ff1e OwnerIds=586202950116966402"
+resolve_s3 = true
+confirm_changeset = true

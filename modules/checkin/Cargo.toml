@@ -1,0 +1,23 @@
+[package]
+name = "ferris-checkin"
+description = "Daily check-in posts with goals and streaks"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+ferris-core.workspace = true
+serenity.workspace = true
+chrono.workspace = true
+chrono-tz.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+aws-sdk-dynamodb.workspace = true
+serde_dynamo.workspace = true
+# For the migration tool
+tokio.workspace = true
+aws-config.workspace = true
+
+[[bin]]
+name = "migrate-from-daily-checkin"
+path = "src/bin/migrate.rs"

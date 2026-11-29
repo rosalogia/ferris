@@ -1,0 +1,11 @@
+# Who must approve changes (with "Require review from Code Owners" on main; see README.org).
+#
+# Everything shared needs the maintainer: the core, the bot's module list, template.yaml, CI,
+# access policies, and Cargo.lock, so adding any dependency is always reviewed. Installing a
+# new module touches crates/bot and template.yaml, so new modules are always reviewed too.
+*                     @rosalogia
+
+# Module authors own their module's code and can approve its changes on their own. Add a line
+# per module: /modules/<name>/  @<github-username>
+/modules/ping/        @rosalogia
+/modules/checkin/     @rosalogia
